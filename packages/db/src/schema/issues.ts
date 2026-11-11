@@ -270,5 +270,8 @@ export const issues = pgTable(
     companyIssueNumberIdx: index("issues_company_issue_number_idx")
       .on(table.companyId, table.issueNumber)
       .concurrently(),
+    respawnPredecessorIdx: uniqueIndex("issues_respawn_predecessor_uq")
+      .on(table.companyId, table.originKind, table.originId)
+      .where(sql`${table.originKind} = 'respawn' and ${table.originId} is not null`),
   }),
 );
