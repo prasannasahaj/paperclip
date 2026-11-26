@@ -1922,9 +1922,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
+          const blockerAttention = blockerAttentionOf(issue);
+          const coveredByTerminalBlockerCard = terminalBlockerRequiresAttention(blockerAttention)
+            && Boolean(blockerAttention.terminalBlockerIssueId)
+            && blockerAttention.terminalBlockerIssueId !== issue.id;
           const humanOwnerMatches = descriptor?.owner === "board"
             || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
-          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
+          if (descriptor && humanOwnerMatches && !coveredByTerminalBlockerCard && isProspectiveBlockedTransition(issue)) {
             const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
             const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
             if (!summaryOnly) {
@@ -1968,7 +1972,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               since: issue.blockedTransitionAt,
             }, { key: `blocked:${issue.id}`, anchor: true });
           }
-          const blockerAttention = blockerAttentionOf(issue);
           if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
           const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
           const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
