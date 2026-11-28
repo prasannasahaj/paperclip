@@ -1,5 +1,5 @@
-import { agents, chatConversations, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { agents, chatConversations, issueRelations, issues, type Db } from "@paperclipai/db";
+import { and, eq, ne } from "drizzle-orm";
 import { HttpError } from "../../errors.js";
 import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { resolveExternalRunAuthorizingUser } from "../../modules/external-agents/index.js";
@@ -35,6 +35,25 @@ export async function hasExternalChatBinding(
     .where(and(eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId)))
     .limit(1);
   return Boolean(binding);
+}
+
+export async function agentOwnsUnresolvedBlockingIssue(
+  db: Db,
+  input: { companyId: string; issueId: string; agentId: string },
+): Promise<boolean> {
+  const [blocking] = await db
+    .select({ id: issues.id })
+    .from(issueRelations)
+    .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+    .where(and(
+      eq(issueRelations.companyId, input.companyId),
+      eq(issueRelations.type, "blocks"),
+      eq(issueRelations.relatedIssueId, input.issueId),
+      eq(issues.assigneeAgentId, input.agentId),
+      ne(issues.status, "done"),
+    ))
+    .limit(1);
+  return Boolean(blocking);
 }
 
 /**

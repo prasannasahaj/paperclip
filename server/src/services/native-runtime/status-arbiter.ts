@@ -292,6 +292,8 @@ export function arbitrateNativeStatus(input: {
   agentBlockerRecoverable?: boolean;
   /** The task cannot change agent assignee (conversation, external chat binding, non-owner run, or unassignable owner). */
   blockerHandoffLocked?: boolean;
+  /** The agent a blocked report names is the assignee of an unresolved issue that blocks this task. */
+  namedAgentOwnsBlockingIssue?: boolean;
   /** A chat request for this task and agent is waiting as a deferred wake behind this run. */
   hasQueuedChatRequest?: boolean;
   failureRetryCount?: number;
@@ -546,9 +548,9 @@ export function arbitrateNativeStatus(input: {
     input.hasUnresolvedIssueBlockers === true &&
     (["done", "blocked"].includes(input.assessment.reportedDisposition) || unfinishedResponseWait || (input.assessment.continuation?.kind === "monitor" && !authorizedMonitorWait))
   ) {
-    const { owner, handoffAgentId } = resolveBlockerHandoff(
-      input.assessment.blocker, input.agentId, input.blockerHandoffLocked,
-    );
+    const { owner, handoffAgentId } = input.namedAgentOwnsBlockingIssue
+      ? { owner: { agentId: input.agentId }, handoffAgentId: undefined }
+      : resolveBlockerHandoff(input.assessment.blocker, input.agentId, input.blockerHandoffLocked);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "blocked",

@@ -77,7 +77,7 @@ import {
   type NativeAuthoritativeIssueStatus,
   gateDoneOnConfiguredReview,
 } from "./status-arbiter.js";
-import { evaluateBlockerAgentHandoff } from "./blocker-owner-handoff.js";
+import { agentOwnsUnresolvedBlockingIssue, evaluateBlockerAgentHandoff } from "./blocker-owner-handoff.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
   commitNativeStatusDecision,
@@ -1831,6 +1831,9 @@ export async function finalizeNativeRun(input: {
     await cancelStoppedRunContinuation(input.db, { companyId: run.companyId, resultJson: savedStop }, toolCallLoopContinuationKey(run.id));
     const namedBlockerAgentId = assessment.blocker?.ownerAgentId && assessment.blocker.ownerAgentId !== run.agentId
       ? assessment.blocker.ownerAgentId : null;
+    const namedAgentOwnsBlockingIssue = namedBlockerAgentId !== null && await agentOwnsUnresolvedBlockingIssue(input.db, {
+      companyId: run.companyId, issueId: authoritativeIssue.id, agentId: namedBlockerAgentId,
+    });
     const blockerHandoffLocked = namedBlockerAgentId !== null && !(await evaluateBlockerAgentHandoff(input.db, {
       companyId: run.companyId,
       issue: authoritativeIssue,
@@ -1866,6 +1869,7 @@ export async function finalizeNativeRun(input: {
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && result.reportedWorkDisposition === "blocked",
       blockerHandoffLocked,
+      namedAgentOwnsBlockingIssue,
       hasQueuedChatRequest: terminalState === "succeeded" && result.reportedWorkDisposition === "blocked"
         && await hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId }),
       failureRetryCount: executionFailureRetryCount(run),

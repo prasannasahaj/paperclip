@@ -934,4 +934,22 @@ describe("native status authority", () => {
       monitorWaitAuthorized: true,
     })).toMatchObject({ statusAction: "blocked", toStatus: "blocked", reasonCode: "durable_dependency_blocker_bound", effects: [] });
   });
+
+  it("keeps a dependency-gated block with its reporter when the named agent owns the blocking issue", () => {
+    const action = "Wait for the QA browser check.";
+    const blocked = assessment({
+      reportedDisposition: "blocked",
+      blocker: { boardOwned: false, ownerKind: "agent", ownerAgentId: "qa-verifier", scope: "current_track", unblockAction: action },
+    });
+    const decision = arbitrate({ assessment: blocked, hasUnresolvedIssueBlockers: true, namedAgentOwnsBlockingIssue: true });
+    expect(decision).toEqual(
+      expect.objectContaining({
+        toStatus: "blocked",
+        reasonCode: "durable_dependency_blocker_bound",
+        unblockDescriptor: { owner: { agentId: "agent" }, action },
+        effects: [],
+      }),
+    );
+    expect(decision.handoffAgentId).toBeUndefined();
+  });
 });
