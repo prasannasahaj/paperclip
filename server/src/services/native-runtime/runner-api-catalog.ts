@@ -26,6 +26,11 @@ export interface RunnerApiOperation {
   callPolicy: "rest" | "protocol";
 }
 
+export const ACTIVE_RUN_RESTRICTION = "Active run and assignment must remain authorized.";
+export const STANDARD_RUNNER_RESTRICTIONS = [ACTIVE_RUN_RESTRICTION,
+  "The HTTP route enforces the same endpoint, payload, company, resource and approval permissions as agent REST access."] as const;
+export const STANDARD_DEDICATED_TOOL_GUIDANCE = "Prefer an available dedicated tool for its supported fields. call_api supports the route's other operations and fields under the same agent permissions.";
+
 const METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
 const SYNONYMS: Record<string, string> = {
   task: "issue", tasks: "issues", employee: "agent", employees: "agents",
@@ -128,13 +133,12 @@ export function buildRunnerApiCatalog(document: Json = buildOpenApiDocument()): 
           const descriptor = CAPABILITY_SEMANTIC_TOOL_CATALOG.find(tool => tool.operationId === name);
           return descriptor ? [{ name, description: descriptor.description, supportedParameters: Object.keys((descriptor.inputSchema as Json).properties ?? {}) }] : [];
         }),
-        runnerRestrictions: ["Active run and assignment must remain authorized.",
-          conversationalConfirmation
-            ? "This records an ordinary conversational confirmation under existing resolver permissions. It cannot decide governed approvals or impersonate the user."
-            : "The HTTP route enforces the same endpoint, payload, company, resource and approval permissions as agent REST access."],
+        runnerRestrictions: conversationalConfirmation
+          ? [ACTIVE_RUN_RESTRICTION, "This records an ordinary conversational confirmation under existing resolver permissions. It cannot decide governed approvals or impersonate the user."]
+          : [...STANDARD_RUNNER_RESTRICTIONS],
         dedicatedToolGuidance: dedicatedTools(method, path).includes("hire_agent")
           ? "Prefer hire_agent for native teammate identity and persona fields. It fixes the reportsTo and source task context and inherits the caller's native runtime. Additional API fields use the route's existing agent permissions."
-          : "Prefer an available dedicated tool for its supported fields. call_api supports the route's other operations and fields under the same agent permissions.",
+          : STANDARD_DEDICATED_TOOL_GUIDANCE,
         allowedModes: operation["x-paperclip-connection-management"] ? (method === "GET" ? ["standard", "ask", "planning"] : ["standard"]) : method !== "GET" && (path.endsWith("/case-handoffs") || /\/handoffs\//.test(path)) ? ["standard"]
           : method === "GET" || method === "HEAD" || taskTitleUpdate || readOnlyPreview ? ["standard", "ask", "planning", "skill_test"]
           : conversationalConfirmation ? ["standard", "planning", "skill_test"] : ["standard", "skill_test"],
