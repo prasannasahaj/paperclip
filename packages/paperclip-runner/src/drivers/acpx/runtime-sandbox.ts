@@ -444,6 +444,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
         model: input.binding.requestedModel,
         availableModels: [input.binding.requestedModel],
         ...(input.binding.claudeEffort ? { effortLevel: input.binding.claudeEffort } : {}),
+        autoMemoryEnabled: false,
         permissions: {
           ...((input.binding.permissionMode === "approve-reads" || input.binding.permissionMode === "approve-paperclip")
             ? { allow: claudePaperclipPermissionRules(input.tools ?? [], input.binding.permissionMode) }

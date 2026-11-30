@@ -224,6 +224,14 @@ describe("ACPX runtime sandbox", () => {
     },
   );
 
+  it("turns off Claude auto-memory because the per-run home discards it after the run", async () => {
+    const fixture = await sandboxFixture("claude");
+    const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent: "claude" });
+    await sandbox.initializeOwnedConfiguration?.();
+    const settings = JSON.parse(await readFile(join(sandbox.agentHomeDirectory, "settings.json"), "utf8"));
+    expect(settings.autoMemoryEnabled).toBe(false);
+  });
+
   it("restores bound Claude effort in private settings across cold connections", async () => {
     const fixture = await sandboxFixture("claude");
     for (const claudeEffort of ["high", "xhigh", "max"] as const) {
