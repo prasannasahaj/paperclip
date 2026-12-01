@@ -3,10 +3,16 @@ import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipa
 
 const UNSTARTED_SUPERSEDED_RUN_CODES = ["recovery_no_longer_needed", "issue_closed_before_start", "issue_execution_lock_changed"];
 
+const OBSERVER_WAKE_REASONS = ["issue_blocker_stalled"];
+
+const heartbeatRunWakeReason = sql`${heartbeatRuns.contextSnapshot}->>'wakeReason'`;
+
 export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.status; startedAt: SQL | typeof heartbeatRuns.startedAt;
-  errorCode: SQL | typeof heartbeatRuns.errorCode } = heartbeatRuns) {
+  errorCode: SQL | typeof heartbeatRuns.errorCode; wakeReason?: SQL } = heartbeatRuns) {
+  const wakeReason = run.wakeReason ?? heartbeatRunWakeReason;
   return sql`not (${run.status} = 'cancelled' and ${run.startedAt} is null
-    and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))`;
+    and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))
+    and coalesce(${wakeReason}, '') not in (${sql.join(OBSERVER_WAKE_REASONS.map(reason => sql`${reason}`), sql`, `)})`;
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
@@ -32,7 +38,8 @@ export async function heldTaskRetryRefusals(db: Pick<Db, "selectDistinctOn">, co
       where latest.company_id = ${companyId} and (latest.issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
         or latest.native_issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
         or latest.context_snapshot->>'issueId' = ${agentWakeupRequests.payload}->>'issueId')
-        and ${taskAttemptCondition({ status: sql`latest.status`, startedAt: sql`latest.started_at`, errorCode: sql`latest.error_code` })}
+        and ${taskAttemptCondition({ status: sql`latest.status`, startedAt: sql`latest.started_at`, errorCode: sql`latest.error_code`,
+          wakeReason: sql`latest.context_snapshot->>'wakeReason'` })}
       order by latest.created_at desc, latest.id desc limit 1)` })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "deferred_issue_execution"),

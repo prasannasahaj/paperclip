@@ -817,6 +817,15 @@ describe("durable task Retry admission", () => {
       expect(state).toEqual(systemRecovery);
     }
   });
+  it("keeps the assignee's failed attempt retryable after a manager's stalled-task wake ran on the task", async () => {
+    const input = await seed();
+    const managerId = randomUUID();
+    await db.insert(agents).values({ id: managerId, companyId: input.companyId, name: "Manager", adapterType: "paperclip_runner", status: "idle" });
+    await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: input.companyId, agentId: managerId, issueId: input.issueId,
+      status: "failed", errorCode: "controller_lease_lost", startedAt: new Date(), finishedAt: new Date(),
+      createdAt: new Date(Date.now() + 60_000), contextSnapshot: { issueId: input.issueId, wakeReason: "issue_blocker_stalled" } });
+    expect(await requestTaskRetry(input)).toMatchObject({ accepted: true, stale: false });
+  });
   it("does not resurrect completed tasks or retry an obsolete assignment", async () => {
     const input = await seed();
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, input.issueId));
