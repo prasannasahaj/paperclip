@@ -128,7 +128,12 @@ export async function deferWhileFeatureWorkspaceHeld(db: Db, input: {
     excludeIssueId: input.issueId,
     excludeRunId: input.run.id,
   });
-  if (!holder || holder.stale) return;
+  if (!holder) return;
+  if (holder.stale) {
+    throw new ConfigurationIncompleteFailure(`Run ${holder.runId} still holds this feature worktree after more than an hour without output, so another agent cannot be placed in it. Stop that run or give this task its own workspace.`, {
+      configurationIncomplete: { reason: "shared_realization_unsupported", issueId: input.issueId, holderRunId: holder.runId, holderStale: true },
+    });
+  }
   throw new WorkspaceBusyDeferral({
     holder,
     executionWorkspaceId: input.executionWorkspaceId,

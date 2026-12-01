@@ -21,6 +21,7 @@ import {
   type HeartbeatRetryDependencies,
 } from "../services/heartbeat/retries.ts";
 import { deferWhileFeatureWorkspaceHeld } from "../services/heartbeat/environment-selection.ts";
+import { ConfigurationIncompleteFailure } from "../services/heartbeat/run-preparation.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -187,7 +188,7 @@ describeEmbeddedPostgres("feature workspace concurrency", () => {
       .resolves.toBeUndefined();
   });
 
-  it("a holder silent past the staleness cutoff does not defer the run", async () => {
+  it("a holder silent past the staleness cutoff fails the run closed instead of sharing the worktree", async () => {
     const fixture = await seedFeature(featureScopePolicy);
     const holderRun = await startRun(fixture, fixture.rootIssueId);
     const longAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -195,7 +196,15 @@ describeEmbeddedPostgres("feature workspace concurrency", () => {
       .where(eq(heartbeatRuns.id, holderRun.id));
     const childRun = await startRun(fixture, fixture.childIssueId);
 
-    await expect(deferral(fixture, { issueId: fixture.childIssueId, executionWorkspaceId: fixture.workspaceId, run: childRun }))
-      .resolves.toBeUndefined();
+    const staleHolderOutcome = deferral(fixture, { issueId: fixture.childIssueId, executionWorkspaceId: fixture.workspaceId, run: childRun });
+
+    await expect(staleHolderOutcome).rejects.toBeInstanceOf(ConfigurationIncompleteFailure);
+    await expect(staleHolderOutcome).rejects.toMatchObject({
+      resultJson: {
+        configurationIncomplete: {
+          reason: "shared_realization_unsupported", issueId: fixture.childIssueId, holderRunId: holderRun.id, holderStale: true,
+        },
+      },
+    });
   });
 });
