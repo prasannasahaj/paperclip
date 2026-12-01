@@ -262,6 +262,7 @@ export async function loadLatestInterruptionRuns(
           status: sql`${ownerRun.status}`,
           startedAt: sql`${ownerRun.startedAt}`,
           errorCode: sql`${ownerRun.errorCode}`,
+          wakeReason: sql`null`,
         }),
       ),
     )

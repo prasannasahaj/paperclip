@@ -22,11 +22,17 @@ export function isSuppressedDispositionRepairRun(run: {
   );
 }
 
+const OBSERVER_WAKE_REASONS = ["issue_blocker_stalled"];
+
+const heartbeatRunWakeReason = sql`${heartbeatRuns.contextSnapshot}->>'wakeReason'`;
+
 export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.status; startedAt: SQL | typeof heartbeatRuns.startedAt;
-  errorCode: SQL | typeof heartbeatRuns.errorCode } = heartbeatRuns) {
+  errorCode: SQL | typeof heartbeatRuns.errorCode; wakeReason?: SQL } = heartbeatRuns) {
+  const wakeReason = run.wakeReason ?? heartbeatRunWakeReason;
   return sql`not (${run.status} = 'cancelled' and ((${run.startedAt} is null
     and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))
-    or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))`;
+    or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))
+    and coalesce(${wakeReason}, '') not in (${sql.join(OBSERVER_WAKE_REASONS.map(reason => sql`${reason}`), sql`, `)})`;
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
