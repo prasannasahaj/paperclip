@@ -2,6 +2,7 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
 import { readControllerProcess } from "./controller-process-identity.js";
+import { readRunCancellation } from "./run-cancellation.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeMode" | "status" | "errorCode" | "resultJson" | "controllerBootId">;
@@ -45,4 +46,13 @@ export function isReplacedPreparation(run: Run & { controllerProcess?: unknown }
     ? evidence as Record<string, unknown> : null;
   return record?.kind === "bootstrap" && record.providerWorkStarted === false
     && readControllerProcess(run.controllerProcess) !== null && isServerReplacementInterruption(run, currentBootId);
+}
+
+export function isLostControllerLeaseAfterDispatch(run: Pick<Run, "runtimeMode" | "resultJson">): boolean {
+  if (run.runtimeMode !== "legacy") return false;
+  if (readRunCancellation(run.resultJson)?.source !== "controller_lease") return false;
+  const evidence = run.resultJson?.executionRecovery;
+  const preparation = evidence && typeof evidence === "object" && !Array.isArray(evidence)
+    ? evidence as Record<string, unknown> : null;
+  return !(preparation?.kind === "bootstrap" && preparation.providerWorkStarted === false);
 }
