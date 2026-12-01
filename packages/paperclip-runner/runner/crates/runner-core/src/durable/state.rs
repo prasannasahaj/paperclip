@@ -2764,9 +2764,12 @@ mod tests {
             "sameSession": true,
             "schema": "paperclip.context.compacted.v1",
         });
-        let stored =
-            preserve_bounded_display_content("context.compacted", &payload, sanitize_value(&payload))
-                .unwrap_or_else(|error| panic!("context.compacted was rejected: {error:?}"));
+        let stored = preserve_bounded_display_content(
+            "context.compacted",
+            &payload,
+            sanitize_value(&payload),
+        )
+        .unwrap_or_else(|error| panic!("context.compacted was rejected: {error:?}"));
         assert_eq!(stored["compactionId"], payload["compactionId"]);
     }
 
