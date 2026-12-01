@@ -33,7 +33,7 @@ import {
   serverRestartAttemptCount,
   serverRestartBudgetSpent,
 } from "../execution-recovery-attempt.js";
-import { isReplacedPreparation, isServerReplacementInterruption } from "../server-replacement-interruption.js";
+import { isLostControllerLeaseAfterDispatch, isReplacedPreparation, isServerReplacementInterruption } from "../server-replacement-interruption.js";
 import { failedPreparationOwnsBoundedRetry, isTransientWorkspacePreparationCode } from "../failed-preparation-retry.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
@@ -182,6 +182,7 @@ type LaneRun = Parameters<typeof executionFailureRetryCount>[0] & Partial<Parame
  * transient-failure lane.
  */
 export function usesServerRestartLane(run: LaneRun, preparationLaneTakesRun?: boolean): boolean {
+  if (run.runtimeMode && isLostControllerLeaseAfterDispatch({ runtimeMode: run.runtimeMode, resultJson: run.resultJson ?? null })) return true;
   if (!run.status || !run.runtimeMode || !isServerReplacementInterruption({ runtimeMode: run.runtimeMode, status: run.status,
     errorCode: run.errorCode ?? null, resultJson: run.resultJson ?? null, controllerBootId: run.controllerBootId ?? null }))
     return false;

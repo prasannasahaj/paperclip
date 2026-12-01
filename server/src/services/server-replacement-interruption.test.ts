@@ -68,4 +68,29 @@ describe("server-restart retry accounting", () => {
     expect(usesServerRestartLane(preparation)).toBe(false);
     expect(usesServerRestartLane({ ...preparation, contextSnapshot: spentFailures })).toBe(true);
   });
+
+  describe("a run stopped by its own lost controller lease", () => {
+    const spentFailures = { executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } };
+    const leaseLossCancellation = { source: "controller_lease", expected: false, initiator: { type: "system" },
+      reason: "Legacy controller lease lost (renewal_deadline)", recordedAt: now.toISOString() };
+    const leaseLost = (patch: Record<string, unknown> = {}) => ({
+      ...run({ status: "cancelled", errorCode: "cancelled", resultJson: { cancellation: leaseLossCancellation }, ...patch }),
+      contextSnapshot: spentFailures,
+    });
+
+    it("continues in the server-restart lane so a host sleep never spends the failure budget", () => {
+      expect(usesServerRestartLane(leaseLost())).toBe(true);
+      expect(failedRunRetryBudgetSpent(leaseLost(), now)).toBe(false);
+      expect(usesServerRestartLane(leaseLost({ status: "failed", errorCode: "controller_lease_lost" }))).toBe(true);
+    });
+
+    it("leaves an operator stop, a native run and a lease lost before dispatch in their own lanes", () => {
+      const operatorStop = { source: "operator", expected: true, initiator: { type: "user" },
+        reason: "Stopped by operator", recordedAt: now.toISOString() };
+      expect(usesServerRestartLane(leaseLost({ resultJson: { cancellation: operatorStop } }))).toBe(false);
+      expect(usesServerRestartLane(leaseLost({ runtimeMode: "native" }))).toBe(false);
+      expect(usesServerRestartLane(leaseLost({ resultJson: { cancellation: leaseLossCancellation,
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }))).toBe(false);
+    });
+  });
 });

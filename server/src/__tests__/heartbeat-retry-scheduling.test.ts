@@ -667,6 +667,25 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
   });
 
+  it("continues through repeated lost controller leases without spending the failure budget", async () => {
+    const { runId, now } = await seedMaxTurnFixture();
+    const leaseLossCancellation = { source: "controller_lease", expected: false, initiator: { type: "system" },
+      reason: "Legacy controller lease lost (renewal_deadline)", recordedAt: now.toISOString() };
+    const leaseLossFields = { status: "cancelled", errorCode: "cancelled", runtimeMode: "legacy", finishedAt: now,
+      resultJson: { cancellation: leaseLossCancellation, conversationContinuation: "continue_conversation_v1" } } as const;
+    await db.update(heartbeatRuns).set(leaseLossFields).where(eq(heartbeatRuns.id, runId));
+    let predecessor = runId;
+    for (let sleeps = 1; sleeps <= 4; sleeps += 1) {
+      const outcome = await heartbeat.scheduleBoundedRetry(predecessor, { now, random: () => 0 });
+      expect(outcome.outcome).toBe("scheduled");
+      const [child] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, predecessor));
+      expect(child).toMatchObject({ scheduledRetryReason: "server_restart", scheduledRetryAttempt: sleeps });
+      expect(child!.contextSnapshot?.executionRetryAccounting).toMatchObject({ failureRetries: 0, serverRestarts: sleeps });
+      predecessor = child!.id;
+      await db.update(heartbeatRuns).set(leaseLossFields).where(eq(heartbeatRuns.id, predecessor));
+    }
+  });
+
   it.each(["dependency", "disabled", "reassigned"])("respects the %s gate for interrupted conversations", async gate => {
     const { companyId, agentId, issueId, runId, now } = await seedMaxTurnFixture();
     await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "process_lost",
