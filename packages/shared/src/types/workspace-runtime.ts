@@ -23,6 +23,8 @@ export type ExecutionWorkspaceMode =
 
 export type SharedWorkspaceConcurrency = "auto" | "serialize" | "allow";
 
+export type TaskWorkspaceScope = "task" | "feature";
+
 export type ExecutionWorkspaceProviderType =
   | "plugin"
   | "local_fs"
@@ -173,6 +175,7 @@ export interface ProjectExecutionWorkspacePolicy {
   enabled: boolean;
   storageProviderPluginId?: string | null;
   sharedWorkspaceConcurrency?: SharedWorkspaceConcurrency;
+  taskWorkspaceScope?: TaskWorkspaceScope;
   defaultMode?: ProjectExecutionWorkspaceDefaultMode;
   allowIssueOverride?: boolean;
   defaultProjectWorkspaceId?: string | null;

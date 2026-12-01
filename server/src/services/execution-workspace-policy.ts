@@ -5,6 +5,7 @@ import type {
   ProjectExecutionWorkspaceDefaultMode,
   ProjectExecutionWorkspacePolicy,
   SharedWorkspaceConcurrency,
+  TaskWorkspaceScope,
 } from "@paperclipai/shared";
 import { asString, parseObject } from "../adapters/utils.js";
 
@@ -119,6 +120,7 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
   const allowIssueOverride =
     typeof parsed.allowIssueOverride === "boolean" ? parsed.allowIssueOverride : undefined;
   const sharedWorkspaceConcurrency = parseSharedWorkspaceConcurrency(parsed.sharedWorkspaceConcurrency);
+  const taskWorkspaceScope = parseTaskWorkspaceScope(parsed.taskWorkspaceScope);
   const normalizedDefaultMode = (() => {
     if (
       defaultMode === "shared_workspace" ||
@@ -136,6 +138,7 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
     enabled,
     ...(typeof parsed.storageProviderPluginId === "string" || parsed.storageProviderPluginId === null ? { storageProviderPluginId: parsed.storageProviderPluginId } : {}),
     ...(sharedWorkspaceConcurrency ? { sharedWorkspaceConcurrency } : {}),
+    ...(taskWorkspaceScope ? { taskWorkspaceScope } : {}),
     ...(normalizedDefaultMode ? { defaultMode: normalizedDefaultMode } : {}),
     ...(allowIssueOverride !== undefined ? { allowIssueOverride } : {}),
     ...(defaultProjectWorkspaceId ? { defaultProjectWorkspaceId } : {}),
@@ -426,6 +429,14 @@ export function parseIssueAssigneeAdapterOverrides(
 
 function parseSharedWorkspaceConcurrency(raw: unknown): SharedWorkspaceConcurrency | undefined {
   return raw === "auto" || raw === "serialize" || raw === "allow" ? raw : undefined;
+}
+
+function parseTaskWorkspaceScope(raw: unknown): TaskWorkspaceScope | undefined {
+  return raw === "task" || raw === "feature" ? raw : undefined;
+}
+
+export function resolveTaskWorkspaceScope(policy: ProjectExecutionWorkspacePolicy | null): TaskWorkspaceScope {
+  return policy?.enabled ? policy.taskWorkspaceScope ?? "task" : "task";
 }
 
 export function resolveSharedWorkspaceConcurrency(input: {

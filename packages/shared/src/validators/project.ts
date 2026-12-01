@@ -25,6 +25,7 @@ export const projectExecutionWorkspacePolicySchema = z
   .object({
     enabled: z.boolean(),
     sharedWorkspaceConcurrency: z.enum(["auto", "serialize", "allow"]).optional(),
+    taskWorkspaceScope: z.enum(["task", "feature"]).optional(),
     defaultMode: z.enum(["shared_workspace", "isolated_workspace", "operator_branch", "adapter_default"]).optional(),
     allowIssueOverride: z.boolean().optional(),
     defaultProjectWorkspaceId: z.string().guid().optional().nullable(),

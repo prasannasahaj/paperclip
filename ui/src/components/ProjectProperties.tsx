@@ -5,7 +5,7 @@ import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationCont
 import { useState, type ReactNode } from "react";
 import { Link } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Project, SharedWorkspaceConcurrency } from "@paperclipai/shared";
+import type { Project, SharedWorkspaceConcurrency, TaskWorkspaceScope } from "@paperclipai/shared";
 import { ProjectGitAuthorization } from "./ProjectGitAuthorization";
 import { ProjectRepositories } from "./ProjectRepositories";
 import { cn, formatDate } from "../lib/utils";
@@ -52,6 +52,7 @@ export type ProjectConfigFieldKey =
   | "execution_workspace_enabled"
   | "execution_workspace_default_mode"
   | "execution_workspace_shared_concurrency"
+  | "execution_workspace_task_scope"
   | "execution_workspace_base_ref"
   | "execution_workspace_branch_template"
   | "execution_workspace_worktree_parent_dir"
@@ -78,6 +79,23 @@ const SHARED_WORKSPACE_CONCURRENCY_OPTIONS: {
     value: "allow",
     label: "Allow",
     help: "Runs never wait for the workspace; concurrent edits are possible.",
+  },
+];
+
+const TASK_WORKSPACE_SCOPE_OPTIONS: {
+  value: TaskWorkspaceScope;
+  label: string;
+  help: string;
+}[] = [
+  {
+    value: "task",
+    label: "Task",
+    help: "Each task gets its own isolated workspace.",
+  },
+  {
+    value: "feature",
+    label: "Feature",
+    help: "Tasks under the same parent feature share one isolated workspace.",
   },
 ];
 
@@ -300,6 +318,8 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   // Absent/unset round-trips as "auto" — we only write a value once the user picks one.
   const executionWorkspaceSharedConcurrency: SharedWorkspaceConcurrency =
     executionWorkspacePolicy?.sharedWorkspaceConcurrency ?? "auto";
+  const executionWorkspaceTaskScope: TaskWorkspaceScope =
+    executionWorkspacePolicy?.taskWorkspaceScope ?? "task";
   const executionWorkspaceStrategy = executionWorkspacePolicy?.workspaceStrategy ?? {
     type: "git_worktree",
     baseRef: "",
@@ -901,6 +921,46 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                       <p className="text-(length:--text-micro) text-muted-foreground">
                         {SHARED_WORKSPACE_CONCURRENCY_OPTIONS.find(
                           (option) => option.value === executionWorkspaceSharedConcurrency,
+                        )?.help}
+                      </p>
+                    </div>
+
+                    <div className="space-y-0.5">
+                      <div className="mb-1 flex items-center gap-1.5">
+                        <label className="flex items-center gap-2 text-sm">
+                          <span>Workspace per</span>
+                          <SaveIndicator state={fieldState("execution_workspace_task_scope")} />
+                        </label>
+                      </div>
+                      {onUpdate || onFieldUpdate ? (
+                        <select
+                          className="w-full rounded border border-border bg-transparent px-2 py-1 text-xs outline-none"
+                          aria-label="Workspace per"
+                          value={executionWorkspaceTaskScope}
+                          onChange={(e) =>
+                            commitField(
+                              "execution_workspace_task_scope",
+                              updateExecutionWorkspacePolicy({
+                                taskWorkspaceScope: e.target.value as TaskWorkspaceScope,
+                              })!,
+                            )}
+                        >
+                          {TASK_WORKSPACE_SCOPE_OPTIONS.map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <div className="text-xs">
+                          {TASK_WORKSPACE_SCOPE_OPTIONS.find(
+                            (option) => option.value === executionWorkspaceTaskScope,
+                          )?.label}
+                        </div>
+                      )}
+                      <p className="text-(length:--text-micro) text-muted-foreground">
+                        {TASK_WORKSPACE_SCOPE_OPTIONS.find(
+                          (option) => option.value === executionWorkspaceTaskScope,
                         )?.help}
                       </p>
                     </div>

@@ -19,6 +19,7 @@ import {
   resolvePinnedIssueWorkspaceStrategyType,
   resolveExecutionWorkspaceMode,
   resolveSharedWorkspaceConcurrency,
+  resolveTaskWorkspaceScope,
   selectEnvironmentExecutionWorkspaceSettings,
 } from "../services/execution-workspace-policy.ts";
 
@@ -104,6 +105,31 @@ describe("execution workspace policy helpers", () => {
       enabled: true,
       sharedWorkspaceConcurrency: "parallel",
     }).success).toBe(false);
+  });
+
+  it("parses taskWorkspaceScope feature", () => {
+    expect(
+      parseProjectExecutionWorkspacePolicy({ enabled: true, taskWorkspaceScope: "feature" })?.taskWorkspaceScope,
+    ).toBe("feature");
+    expect(
+      projectExecutionWorkspacePolicySchema.parse({ enabled: true, taskWorkspaceScope: "feature" }).taskWorkspaceScope,
+    ).toBe("feature");
+  });
+
+  it("ignores unknown taskWorkspaceScope values", () => {
+    expect(
+      parseProjectExecutionWorkspacePolicy({ enabled: true, taskWorkspaceScope: "epic" }),
+    ).toEqual({ enabled: true });
+    expect(
+      projectExecutionWorkspacePolicySchema.safeParse({ enabled: true, taskWorkspaceScope: "epic" }).success,
+    ).toBe(false);
+  });
+
+  it("resolveTaskWorkspaceScope defaults to task when policy is null or disabled", () => {
+    expect(resolveTaskWorkspaceScope(null)).toBe("task");
+    expect(resolveTaskWorkspaceScope({ enabled: false, taskWorkspaceScope: "feature" })).toBe("task");
+    expect(resolveTaskWorkspaceScope({ enabled: true })).toBe("task");
+    expect(resolveTaskWorkspaceScope({ enabled: true, taskWorkspaceScope: "feature" })).toBe("feature");
   });
 
   it("accepts an existing-branch pin only with isolated mode and a git_worktree strategy", () => {
