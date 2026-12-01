@@ -34,7 +34,7 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "./workspace-host-provision.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js";
-import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings } from "./task-workspace-lineage.js";
+import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings, isFeatureWorkspaceBinding, resolveShareableFeatureWorkspaceId } from "./task-workspace-lineage.js";
 import { executionWorkspaceRepositoryService, canonicalRepositoryRoot } from "./execution-workspace-repositories.js";
 import { assertSelectedWorkspaceTrust, type TaskWorkspaceCreationTrustContext } from "./task-repository-acquisition.js";
 import { forbidden } from "../errors.js";
@@ -1552,6 +1552,7 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
 export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: { companyId: string; issueId: string; runId?: string }) {
   const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
   if (!task?.executionWorkspaceId || task.workspacePendingSelection) return false;
+  if (await isFeatureWorkspaceBinding(tx, task)) return false;
   if (!await bindsRelativesExecutionWorkspace(tx, { companyId: input.companyId, executionWorkspaceId: task.executionWorkspaceId, task })) {
     return false;
   }
@@ -1573,6 +1574,22 @@ export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: 
     workspaceBindingRevision: task.workspaceBindingRevision + 1,
     updatedAt: new Date(),
   }).where(eq(issues.id, task.id));
+  return true;
+}
+
+export async function bindFeatureWorkspace(tx: DbTransaction, input: { companyId: string; issueId: string }): Promise<boolean> {
+  const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
+  if (!task?.parentId || task.executionWorkspaceId || task.workspacePendingSelection) return false;
+  if (task.workspaceSelection?.source === "explicit") return false;
+  const sharedWorkspaceId = await resolveShareableFeatureWorkspaceId(tx, task);
+  if (!sharedWorkspaceId) return false;
+  await notifyStatusCardIssueChange(tx, task.companyId);
+  await tx.update(issues).set({
+    executionWorkspaceId: sharedWorkspaceId,
+    executionWorkspacePreference: "reuse_existing",
+    workspaceBindingRevision: task.workspaceBindingRevision + 1,
+    updatedAt: new Date(),
+  }).where(and(eq(issues.id, task.id), eq(issues.companyId, task.companyId)));
   return true;
 }
 
@@ -1816,6 +1833,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
    * that wait: the run proceeds on its current binding and nobody is asked to act.
    */
   async function releaseAncestorWorkspaceBindingAtAdmission(input: { companyId: string; issueId: string; runId: string }) {
+    const released = await releaseRelativeWorkspaceBindingAtAdmission(input);
+    const bound = await bindFeatureWorkspaceAtAdmission(input);
+    return released || bound;
+  }
+
+  async function releaseRelativeWorkspaceBindingAtAdmission(input: { companyId: string; issueId: string; runId: string }) {
     // Cheap unlocked pre-check: a task bound to a workspace it created keeps it.
     // When a relative selected that workspace, the relative is the one that moves.
     const [candidate] = await db.select({ sourceIssueId: executionWorkspaces.sourceIssueId })
@@ -1823,6 +1846,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
     if (!candidate || candidate.sourceIssueId === input.issueId) return false;
     return db.transaction(tx => releaseAncestorWorkspaceBinding(tx, input));
+  }
+
+  async function bindFeatureWorkspaceAtAdmission(input: { companyId: string; issueId: string }) {
+    const [candidate] = await db.select({ parentId: issues.parentId, executionWorkspaceId: issues.executionWorkspaceId })
+      .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
+    if (!candidate?.parentId || candidate.executionWorkspaceId) return false;
+    return db.transaction(tx => bindFeatureWorkspace(tx, input));
   }
 
   async function reconcileProjectWorkspaceForProjectMove(input: {

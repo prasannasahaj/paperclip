@@ -1,10 +1,15 @@
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { executionWorkspaces, issues } from "@paperclipai/db";
-import { parseIssueExecutionWorkspaceSettings } from "./execution-workspace-policy.js";
+import { executionWorkspaces, issues, projects } from "@paperclipai/db";
+import type { TaskWorkspaceScope } from "@paperclipai/shared";
+import {
+  parseIssueExecutionWorkspaceSettings,
+  parseProjectExecutionWorkspacePolicy,
+  resolveTaskWorkspaceScope,
+} from "./execution-workspace-policy.js";
 import { loadParentChain } from "./issue-hierarchy.js";
 
-type LineageReader = Pick<Db, "select" | "execute">;
+export type LineageReader = Pick<Db, "select" | "execute">;
 
 /**
  * A subtask never shares a workspace with its parent or any other ancestor.
@@ -185,4 +190,71 @@ export async function isAncestorExecutionWorkspace(
     ))
     .limit(1);
   return Boolean(boundAncestor);
+}
+
+export async function loadProjectTaskWorkspaceScope(
+  db: LineageReader,
+  input: { companyId: string; projectId: string | null },
+): Promise<TaskWorkspaceScope> {
+  if (!input.projectId) return "task";
+  const [project] = await db
+    .select({ executionWorkspacePolicy: projects.executionWorkspacePolicy })
+    .from(projects)
+    .where(and(eq(projects.companyId, input.companyId), eq(projects.id, input.projectId)))
+    .limit(1);
+  return resolveTaskWorkspaceScope(parseProjectExecutionWorkspacePolicy(project?.executionWorkspacePolicy));
+}
+
+export async function resolveFeatureWorkspaceRoot(
+  db: LineageReader,
+  input: { companyId: string; issueId: string },
+): Promise<{ rootIssueId: string; executionWorkspaceId: string | null }> {
+  const chain = await loadParentChain(db, input.companyId, input.issueId);
+  const rootIssueId = chain.at(-1)?.id ?? input.issueId;
+  const [root] = await db
+    .select({ executionWorkspaceId: issues.executionWorkspaceId })
+    .from(issues)
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, rootIssueId)))
+    .limit(1);
+  return { rootIssueId, executionWorkspaceId: root?.executionWorkspaceId ?? null };
+}
+
+export async function resolveShareableFeatureWorkspaceId(
+  db: LineageReader,
+  input: { companyId: string; projectId: string | null; parentId: string | null | undefined },
+): Promise<string | null> {
+  if (!input.parentId || !input.projectId) return null;
+  if (await loadProjectTaskWorkspaceScope(db, input) !== "feature") return null;
+  const root = await resolveFeatureWorkspaceRoot(db, { companyId: input.companyId, issueId: input.parentId });
+  if (!root.executionWorkspaceId) return null;
+  const [rootTask] = await db
+    .select({ projectId: issues.projectId })
+    .from(issues)
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, root.rootIssueId)))
+    .limit(1);
+  if (rootTask?.projectId !== input.projectId) return null;
+  const [workspace] = await db
+    .select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata })
+    .from(executionWorkspaces)
+    .where(and(
+      eq(executionWorkspaces.companyId, input.companyId),
+      eq(executionWorkspaces.id, root.executionWorkspaceId),
+      eq(executionWorkspaces.projectId, input.projectId),
+      eq(executionWorkspaces.status, "active"),
+      eq(executionWorkspaces.mode, "isolated_workspace"),
+      eq(executionWorkspaces.strategyType, "git_worktree"),
+      eq(executionWorkspaces.providerType, "git_worktree"),
+    ))
+    .limit(1);
+  if (!workspace || workspace.metadata?.remoteWorkspace != null) return null;
+  return workspace.id;
+}
+
+export async function isFeatureWorkspaceBinding(
+  db: LineageReader,
+  task: { companyId: string; projectId: string | null; parentId: string | null; executionWorkspaceId: string | null },
+): Promise<boolean> {
+  if (!task.executionWorkspaceId) return false;
+  const sharedWorkspaceId = await resolveShareableFeatureWorkspaceId(db, task);
+  return sharedWorkspaceId === task.executionWorkspaceId;
 }

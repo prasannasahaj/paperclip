@@ -202,12 +202,13 @@ import {
   WORKSPACE_WORKTREE_REQUIRES_PROJECT_REMEDIATION,
   type ParsedExecutionWorkspaceMode,
 } from "./execution-workspace-policy.js";
-import { mergeExecutionWorkspaceConfig } from "./execution-workspaces.js";
+import { bindFeatureWorkspace, mergeExecutionWorkspaceConfig } from "./execution-workspaces.js";
 import {
   buildIndependentTaskWorkspaceSettings,
   isAncestorExecutionWorkspace,
   loadAncestorIssueIds,
   mergeExplicitWorkspaceSettings,
+  resolveShareableFeatureWorkspaceId,
 } from "./task-workspace-lineage.js";
 import { hasChatRunOwnedProviderInteraction } from "./chat-interaction-arbitration.js";
 import { readChatControlChronology } from "./chat-control-chronology.js";
@@ -11029,7 +11030,10 @@ export function issueService(db: Db) {
         // an explicit id copied from the parent (older clients and skills did
         // this). Drop it and keep only the ancestor's strategy, so the subtask
         // realizes its own workspace from the project base.
-        if (executionWorkspaceId && (requestedParentId || issueData.parentId)) {
+        const sharesFeatureWorkspace = Boolean(executionWorkspaceId) && executionWorkspaceId === await resolveShareableFeatureWorkspaceId(tx, {
+          companyId, projectId: issueData.projectId ?? null, parentId: issueData.parentId ?? requestedParentId,
+        });
+        if (executionWorkspaceId && !sharesFeatureWorkspace && (requestedParentId || issueData.parentId)) {
           const ancestorIssueIds = [...new Set([
             ...(await loadAncestorIssueIds(tx, companyId, requestedParentId)),
             ...(await loadAncestorIssueIds(tx, companyId, issueData.parentId)),
@@ -11380,7 +11384,10 @@ export function issueService(db: Db) {
         await notifyStatusCardIssueChange(tx, companyId);
         await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
-        const [issue] = await tx.insert(issues).values(values).returning();
+        const [inserted] = await tx.insert(issues).values(values).returning();
+        const issue = inserted.parentId && await bindFeatureWorkspace(tx, { companyId, issueId: inserted.id })
+          ? (await tx.select().from(issues).where(and(eq(issues.id, inserted.id), eq(issues.companyId, companyId))))[0]!
+          : inserted;
         emitTaskCreatedAfterCommit(issue);
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
         if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
