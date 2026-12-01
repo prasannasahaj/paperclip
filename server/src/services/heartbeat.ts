@@ -9,6 +9,7 @@ import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHECK_MS, type RunStartHandover } from "./run-start-handover.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { autoContextCompactionService } from "./auto-context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
@@ -1417,6 +1418,27 @@ export function heartbeatService(
   // Earlier factories capture these callbacks before queue construction.
   function enqueueWakeup(...args: Parameters<typeof heartbeatQueue.enqueueWakeup>) {
     return heartbeatQueue.enqueueWakeup(...args);
+  }
+
+  const autoContextCompaction = autoContextCompactionService(db, {
+    wakeup: (agentId, options) => enqueueWakeup(agentId, options),
+  });
+
+  async function requestAutoContextCompaction(input: {
+    runId: string;
+    agent: { runtimeConfig: unknown };
+    issueId: string | null;
+  }) {
+    try {
+      const settledRun = await getRun(input.runId);
+      if (!settledRun) return;
+      const outcome = await autoContextCompaction.afterRun({ run: settledRun, agent: input.agent, issueId: input.issueId });
+      if (outcome.requested) {
+        logger.info({ runId: input.runId, compactionRunId: outcome.compactionRunId }, "queued automatic context compaction");
+      }
+    } catch (error) {
+      logger.warn({ err: error, runId: input.runId }, "automatic context compaction was not queued");
+    }
   }
 
   function startNextQueuedRunForAgent(...args: Parameters<typeof heartbeatQueue.startNextQueuedRunForAgent>) {
@@ -3909,6 +3931,7 @@ export function heartbeatService(
           onProviderTraceFinalized: () => { providerTraceFinalized = true; },
           issueContext, onLog,
         }));
+        await requestAutoContextCompaction({ runId: run.id, agent, issueId });
       } catch (err) {
         await persistUsageCaptureFailure?.();
         const agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
