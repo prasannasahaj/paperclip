@@ -35,6 +35,7 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { WorkspaceBusyDeferral, type createHeartbeatRetries } from "./retries.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
+import { sharesFeatureWorkspace } from "../task-workspace-lineage.js";
 import { resolveNativeRecoveryExecutionWorkspaceBinding, resolveExecutionWorkspaceReuseRequestForIssue, WorkspaceValidationFailure } from "./workspaces.js";
 
 type Issue = typeof issues.$inferSelect;
@@ -107,6 +108,33 @@ export interface HeartbeatEnvironmentSelectionInput {
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+export async function deferWhileFeatureWorkspaceHeld(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  executionWorkspaceId: string;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "scheduledRetryReason" | "scheduledRetryAttempt">;
+  wasIssueAssignee: boolean;
+  findExecutionWorkspaceHolder: HeartbeatEnvironmentSelectionInput["services"]["findExecutionWorkspaceHolder"];
+}): Promise<void> {
+  const [task] = await db.select({ projectId: issues.projectId, executionWorkspaceId: issues.executionWorkspaceId })
+    .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).limit(1);
+  if (task?.executionWorkspaceId !== input.executionWorkspaceId) return;
+  if (!await sharesFeatureWorkspace(db, { companyId: input.companyId, id: input.issueId, ...task })) return;
+  const holder = await input.findExecutionWorkspaceHolder({
+    companyId: input.companyId,
+    executionWorkspaceId: input.executionWorkspaceId,
+    excludeIssueId: input.issueId,
+    excludeRunId: input.run.id,
+  });
+  if (!holder || holder.stale) return;
+  throw new WorkspaceBusyDeferral({
+    holder,
+    executionWorkspaceId: input.executionWorkspaceId,
+    deferralAttempt: input.run.scheduledRetryReason === WORKSPACE_BUSY_RETRY_REASON ? (input.run.scheduledRetryAttempt ?? 0) : 0,
+    wasIssueAssignee: input.wasIssueAssignee,
+  });
 }
 
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
@@ -399,6 +427,17 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     projectPolicy: projectExecutionWorkspacePolicy,
     issueSettings: issueExecutionWorkspaceSettings,
   });
+  if (!controllerOnly && !nativeRecoveryExecutionWorkspaceId && issueId &&
+      reusableExistingExecutionWorkspace?.mode === "isolated_workspace") {
+    await deferWhileFeatureWorkspaceHeld(db, {
+      companyId: agent.companyId,
+      issueId,
+      executionWorkspaceId: reusableExistingExecutionWorkspace.id,
+      run,
+      wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
+      findExecutionWorkspaceHolder,
+    });
+  }
   // A reused shared execution workspace (for example one a child task inherited from a
   // parent whose run is still live) follows the same policy as a shared project workspace:
   // only an explicit "allow" is unsupported outside local/SSH; otherwise wait for the holder.

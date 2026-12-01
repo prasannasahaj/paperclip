@@ -1610,6 +1610,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   async function findExecutionWorkspaceHolder(input: {
     companyId: string;
     executionWorkspaceId: string;
+    excludeIssueId?: string;
     excludeRunId: string;
     now?: Date;
   }): Promise<ExecutionWorkspaceHolder | null> {
@@ -1643,6 +1644,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           eq(heartbeatRuns.companyId, input.companyId),
           eq(heartbeatRuns.status, "running"),
           ne(heartbeatRuns.id, input.excludeRunId),
+          ...(input.excludeIssueId ? [ne(sql`${issues.id}::text`, input.excludeIssueId)] : []),
         ),
       )
       .orderBy(asc(lastActivityBefore), asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))

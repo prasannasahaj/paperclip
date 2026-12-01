@@ -250,6 +250,17 @@ export async function resolveShareableFeatureWorkspaceId(
   return workspace.id;
 }
 
+export async function sharesFeatureWorkspace(
+  db: LineageReader,
+  task: { companyId: string; id: string; projectId: string | null; executionWorkspaceId: string | null },
+): Promise<boolean> {
+  if (!task.executionWorkspaceId) return false;
+  const featureWorkspaceId = await resolveShareableFeatureWorkspaceId(db, {
+    companyId: task.companyId, projectId: task.projectId, parentId: task.id,
+  });
+  return featureWorkspaceId === task.executionWorkspaceId;
+}
+
 export async function isFeatureWorkspaceBinding(
   db: LineageReader,
   task: { companyId: string; projectId: string | null; parentId: string | null; executionWorkspaceId: string | null },
