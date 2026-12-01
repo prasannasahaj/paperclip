@@ -72,7 +72,7 @@ export class ContextCompactionError extends Error {
   }
 }
 
-type WakeupFn = (
+export type WakeupFn = (
   agentId: string,
   options: {
     source: "on_demand";
@@ -80,11 +80,11 @@ type WakeupFn = (
     reason: string;
     payload: Record<string, unknown>;
     idempotencyKey: string;
-    requestedByActorType: "user";
-    requestedByActorId: string;
+    requestedByActorType: "user" | "system";
+    requestedByActorId?: string;
     contextSnapshot: Record<string, unknown>;
     allowRunCoalescing: false;
-    manualUserWake: true;
+    manualUserWake?: true;
   },
 ) => Promise<{ id: string } | null>;
 
@@ -148,7 +148,8 @@ export function contextCompactionService(db: Db, deps: { wakeup?: WakeupFn } = {
   async function request(input: {
     companyId: string;
     issue: { id: string; assigneeAgentId: string | null; status: string };
-    userId: string;
+    userId: string | null;
+    triggeringRunId?: string;
     /** The session's last context reading, shown as the divider's "before" size. */
     contextTokensBefore?: number | null;
   }): Promise<{ requestId: string; runId: string }> {
@@ -170,13 +171,14 @@ export function contextCompactionService(db: Db, deps: { wakeup?: WakeupFn } = {
       triggerDetail: "manual",
       reason: CONTEXT_COMPACTION_WAKE_REASON,
       payload: { issueId: input.issue.id, requestId, intent: CONTEXT_COMPACTION_WAKE_REASON },
-      idempotencyKey: `${CONTEXT_COMPACTION_WAKE_REASON}:${requestId}`,
-      requestedByActorType: "user",
-      requestedByActorId: input.userId,
+      idempotencyKey: `${CONTEXT_COMPACTION_WAKE_REASON}:${input.triggeringRunId ?? requestId}`,
+      ...(input.userId === null
+        ? { requestedByActorType: "system" as const }
+        : { requestedByActorType: "user" as const, requestedByActorId: input.userId }),
       // A compaction never joins, or absorbs, another run's work.
       allowRunCoalescing: false,
       // An explicit board click; admission and dispatch recheck its owner.
-      manualUserWake: true,
+      ...(input.userId === null ? {} : { manualUserWake: true as const }),
       contextSnapshot: {
         issueId: input.issue.id,
         taskKey: input.issue.id,
