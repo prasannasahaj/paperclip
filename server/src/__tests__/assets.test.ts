@@ -543,4 +543,26 @@ describe("GET /api/assets/:assetId/content", () => {
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
     expect(res.headers).not.toHaveProperty("content-security-policy");
   });
+
+  it("serves an image whose filename holds a macOS narrow no-break space", async () => {
+    const image = Buffer.from("png-bytes");
+    const storage = createStorageService("image/png");
+    getAssetByIdMock.mockResolvedValue({
+      ...createAsset(),
+      originalFilename: "Screenshot 2026-12-01 at 2.51.45\u202fpm.png",
+      byteSize: image.byteLength,
+    });
+    vi.mocked(storage.getObject).mockResolvedValue({
+      stream: Readable.from(image),
+      contentType: "image/png",
+      contentLength: image.byteLength,
+    });
+
+    const res = await requestApp(await createApp(storage), (baseUrl) =>
+      request(baseUrl).get("/api/assets/asset-1/content"),
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-disposition"]).toMatch(/^inline; filename="[^"]*"; filename\*=UTF-8''Screenshot%202026-12-01%20at%202\.51\.45%E2%80%AFpm\.png$/);
+  });
 });

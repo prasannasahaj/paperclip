@@ -115,6 +115,44 @@ describe("GET /invites/:token/logo", () => {
     expect(mockStorage.getObject).toHaveBeenCalledWith("company-1", "assets/companies/logo-1");
   });
 
+  it("serves a logo whose filename holds a macOS narrow no-break space", async () => {
+    const invite = {
+      id: "invite-1",
+      companyId: "company-1",
+      inviteType: "company_join",
+      allowedJoinTypes: "human",
+      tokenHash: "hash",
+      defaultsPayload: null,
+      expiresAt: new Date("2027-03-07T00:10:00.000Z"),
+      invitedByUserId: null,
+      revokedAt: null,
+      acceptedAt: null,
+      createdAt: new Date("2026-03-07T00:00:00.000Z"),
+      updatedAt: new Date("2026-03-07T00:00:00.000Z"),
+    };
+    mockStorage.headObject.mockResolvedValue({ exists: true, contentType: "image/png", contentLength: 3 });
+    mockStorage.getObject.mockResolvedValue({
+      contentType: "image/png",
+      contentLength: 3,
+      stream: Readable.from([Buffer.from("png")]),
+    });
+    const app = createApp(
+      createDbStub([invite], [{
+        companyId: "company-1",
+        objectKey: "assets/companies/logo-1",
+        contentType: "image/png",
+        byteSize: 3,
+        originalFilename: "Screenshot 2026-12-01 at 2.51.45\u202fpm.png",
+      }]),
+    );
+
+    const res = await request(app).get("/api/invites/pcp_invite_test/logo");
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toContain("image/png");
+    expect(res.headers["content-disposition"]).toMatch(/^inline; filename="[^"]*"; filename\*=UTF-8''Screenshot%202026-12-01%20at%202\.51\.45%E2%80%AFpm\.png$/);
+  });
+
   it("returns 404 when the logo asset record exists but storage does not", async () => {
     const invite = {
       id: "invite-1",
