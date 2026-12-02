@@ -284,6 +284,32 @@ still keep a worktree from expiring.
 Restore points are refused when the file storage is `s3` and the secrets master key
 does not come from `PAPERCLIP_SECRETS_MASTER_KEY`.
 
+## Merge-triggered worktree removal
+
+When the project's `taskWorkspaceScope` is `feature`, a feature worktree is shared by
+a whole task tree, so the tree rarely goes terminal while the merge request waits in
+review. The terminal workspace reaper therefore also removes an isolated `git_worktree`
+workspace once a `merged` `pull_request` work product records the merge, even while the
+root task is still open. Delivery state is `merged_via_work_product`. It works for any
+Git host, GitLab included; the older merge detection through the pull request API is
+GitHub-only and still applies first when it can prove the merge. Under the default
+`task` scope a merged work product is not evidence and the tree must be terminal as
+before.
+
+The work product counts only when it is linked to the workspace, or to an issue in the
+workspace's source issue tree. Removal needs all of these:
+
+- the worktree is clean and its `HEAD` commit exists on the remote, so nothing exists
+  only in the worktree;
+- no non-root issue bound to the workspace is open (the root task may stay open);
+- the workspace is not reopen-pending, and no run is queued or running on it;
+- the cooldown, `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS` (default `1`, `0` disables
+  it), has passed since the later of the work product's `updatedAt` and the workspace's
+  last activity. Activity after the merge restarts the cooldown.
+
+Compaction and the other reaper rules are unchanged. See
+[feature-scoped worktrees](workspace-repositories.md#feature-scoped-worktrees).
+
 ## Isolated task directories
 
 Tasks without a project repository run in a plain (non-Git) directory at

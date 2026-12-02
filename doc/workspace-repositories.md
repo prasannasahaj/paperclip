@@ -253,6 +253,30 @@ outcome, skip reason and reclaimed bytes. See
 [recoverable disk cleanup](recoverable-disk-cleanup.md#converting-existing-standalone-nested-clones)
 for the conditions, verification and crash recovery.
 
+## Feature-scoped worktrees
+
+By default a subtask never shares an ancestor's workspace: each task realizes its own
+worktree from the project base. A project can opt into sharing with
+`taskWorkspaceScope: "feature"` in its execution workspace policy (project settings,
+"Workspace per"). The default is `task`, which keeps the behaviour above.
+
+Under `feature`, the descendants of a root task bind to the root task's workspace
+instead of creating their own, so one feature's tasks work on one branch and one
+checkout. Only that workspace is shared, and only when it is an active, local
+`isolated_workspace` `git_worktree` of the same project; a child in another project, or
+a root whose workspace is remote or not yet realized, keeps its own workspace. A child
+created before the root realizes its workspace binds once the root does.
+
+Runs on a shared worktree never overlap. A run that finds another run holding the
+worktree is deferred and retried (the workspace-busy deferral), and the task's own
+retries are not blocked by its earlier run. If the holder has produced no output for
+more than an hour, the waiting run fails with a configuration-incomplete failure owned by
+a person (reason `shared_realization_unsupported`) rather than sharing the folder; stop
+the stale run or give the task its own workspace, then retry.
+
+A feature worktree is removed after its merge request merges, not when every task is
+terminal. See [merge-triggered worktree removal](recoverable-disk-cleanup.md#merge-triggered-worktree-removal).
+
 ## Terminal workspace compaction
 
 A finished task often keeps its worktree for a long time: the reaper archives a
