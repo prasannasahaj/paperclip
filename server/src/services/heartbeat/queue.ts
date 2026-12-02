@@ -170,6 +170,12 @@ import {
   isThrottleCandidateIssueRewake,
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
+import {
+  DEPENDENCY_WAKE_SETTLE_REASONS,
+  dependencyWakeSettleDueAt,
+  isDependencyWakeSettleCandidate,
+  readDependencyWakeSettleMs,
+} from "./dependency-wake-settle.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
@@ -5587,12 +5593,39 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return createNativeStatusWakeBatch()(input);
   }
 
+  async function selectSettlingSiblingIntents(target: typeof agentWakeupRequests.$inferSelect | null) {
+    if (!target || !isDependencyWakeSettleCandidate(target)) return [];
+    const targetPayload = parseObject(target.payload);
+    const targetIssueId = readNonEmptyString(targetPayload.issueId) ??
+      readNonEmptyString(parseObject(targetPayload._paperclipWakeContext).issueId);
+    if (!targetIssueId) return [];
+    return db
+      .select()
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, target.companyId),
+          eq(agentWakeupRequests.agentId, target.agentId),
+          ne(agentWakeupRequests.id, target.id),
+          eq(agentWakeupRequests.requestedByActorType, "system"),
+          eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+          eq(agentWakeupRequests.status, "queued"),
+          isNull(agentWakeupRequests.runId),
+          inArray(agentWakeupRequests.reason, [...DEPENDENCY_WAKE_SETTLE_REASONS]),
+          sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,issueId}') = ${targetIssueId}`,
+        ),
+      )
+      .orderBy(asc(agentWakeupRequests.requestedAt))
+      .limit(100);
+  }
+
   async function dispatchNativeStatusWakeBatch(input: NativeStatusWakeDispatchInput,
     deliveredByIssueScope: Map<string, NativeStatusWakeDelivery>,
   ) {
     const now = new Date();
     const staleClaimMs = Math.max(1_000, input.staleClaimMs ?? 60_000);
-    const candidates = await db
+    const settleWindowMs = readDependencyWakeSettleMs(process.env);
+    const requestedCandidates = await db
       .select()
       .from(agentWakeupRequests)
       .where(
@@ -5609,6 +5642,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       )
       .orderBy(asc(agentWakeupRequests.requestedAt))
       .limit(Math.max(1, Math.min(input.limit ?? 100, 500)));
+    const settlingSiblings = input.requestId && settleWindowMs > 0
+      ? await selectSettlingSiblingIntents(requestedCandidates[0] ?? null)
+      : [];
+    const candidates = [...requestedCandidates, ...settlingSiblings]
+      .sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
+    const releasedSettleScopes = new Set<string>();
 
     let dispatched = 0;
     let recovered = 0;
@@ -5673,6 +5712,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
         recovered += 1;
         continue;
+      }
+
+      const settleDueAt = dependencyWakeSettleDueAt(candidate, settleWindowMs);
+      if (settleDueAt !== null) {
+        const settleScopeKey = issueId ? `${candidate.companyId}:${candidate.agentId}:${issueId}` : candidate.id;
+        if (settleDueAt <= now.getTime()) releasedSettleScopes.add(settleScopeKey);
+        else if (!releasedSettleScopes.has(settleScopeKey)) {
+          input.onDeferredDeadline?.(settleDueAt);
+          deferred += 1;
+          continue;
+        }
       }
 
       if (

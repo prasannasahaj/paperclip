@@ -5,6 +5,7 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { assignmentWakePayloadSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
+import { dependencyWakeSettleDueAt, readDependencyWakeSettleMs } from "./dependency-wake-settle.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
 
@@ -62,6 +63,7 @@ export function registerDeferredReceiptWork(
           and coalesce(${agentWakeupRequests.requestedByActorType}, '') = 'user'`;
         const columns = { id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
           status: agentWakeupRequests.status, updatedAt: agentWakeupRequests.updatedAt,
+          reason: agentWakeupRequests.reason, requestedAt: agentWakeupRequests.requestedAt,
           claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
           operatorRetry: sql<boolean>`${operatorRetry}`,
           chatRetryAt: sql<string | null>`${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`}`,
@@ -109,7 +111,9 @@ export function registerDeferredReceiptWork(
         return { rows: [...prioritized, ...rows].map(row => {
           const forced = kind === "deferred" && scope?.requestId === row.id;
           const chatRetryAt = kind === "deferred" && !forced && row.chatRetryAt ? Date.parse(row.chatRetryAt) : NaN;
-          const deadline = kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
+          const settleDueAt = kind === "native" ? dependencyWakeSettleDueAt(row, readDependencyWakeSettleMs(process.env)) : null;
+          const deadline = settleDueAt !== null ? settleDueAt
+            : kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
             : kind === "deferred" && row.delayed && !row.interruptedLegacy ? Math.max(row.updatedAt.getTime() + 30_000, chatRetryAt || 0)
             : Number.isFinite(chatRetryAt) ? chatRetryAt
@@ -123,6 +127,7 @@ export function registerDeferredReceiptWork(
         if (!enabled) return null;
         if (kind !== "task_chat") {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
+            reason: agentWakeupRequests.reason, requestedAt: agentWakeupRequests.requestedAt,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
             interruptedLegacy: sql<boolean>`exists (select 1 from heartbeat_runs r
               where r.company_id = ${agentWakeupRequests.companyId} and r.agent_id = ${agentWakeupRequests.agentId}
@@ -139,7 +144,9 @@ export function registerDeferredReceiptWork(
               : kind === "deferred" && current.status === "deferred_issue_execution" && !current.interruptedLegacy
                 && (current.payload?.queuedCommentInterrupt || current.payload?.executionWait)
                 ? current.updatedAt.getTime() + 30_000 : null;
-          const due = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
+          const settleDueAt = kind === "native" ? dependencyWakeSettleDueAt(current, readDependencyWakeSettleMs(process.env)) : null;
+          const retryDue = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
+          const due = settleDueAt === null ? retryDue : Math.max(settleDueAt, retryDue ?? 0);
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
         }
         const errors: unknown[] = [];

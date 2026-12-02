@@ -24,3 +24,18 @@ Cancelling a run or pausing its agent suppresses immediate stranded-work recover
 A queued user message remains a separate continuation request. The release path
 still preserves independently authorized deferred input; stopping the old run
 does not discard that input or grant permission to replay its old tools.
+
+## Settle window for dependency wakes
+
+When several children of one parent finish within minutes of each other, each
+completion queues its own `issue_children_completed` wake, and the assignee
+pays for a full run per completion. Set `PAPERCLIP_DEPENDENCY_WAKE_SETTLE_MS` to
+hold `issue_children_completed` and `issue_blockers_resolved` wakes for that long
+after the first completion. When the window ends, one run starts and every
+queued dependency wake for the same agent and issue is coalesced into it.
+
+The window is off by default (unset, `0`, or a non-number) and is capped at 30
+minutes. Other wake reasons, including comments and assignments, are never held.
+A held wake keeps its `queued` receipt, and the deferred-receipt worker registers
+the window end as its deadline, so no polling is involved. Deployments choose the
+value; Core does not set one.
