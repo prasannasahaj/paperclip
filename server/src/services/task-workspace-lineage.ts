@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, notInArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, issues, projects } from "@paperclipai/db";
 import type { TaskWorkspaceScope } from "@paperclipai/shared";
@@ -219,6 +219,8 @@ export async function resolveFeatureWorkspaceRoot(
   return { rootIssueId, executionWorkspaceId: root?.executionWorkspaceId ?? null };
 }
 
+const CLOSED_WORKSPACE_STATUSES = ["archived", "cleanup_failed"];
+
 async function resolveFeatureRootWorktreeId(
   db: LineageReader,
   input: { companyId: string; projectId: string | null; parentId: string | null | undefined },
@@ -241,7 +243,9 @@ async function resolveFeatureRootWorktreeId(
       eq(executionWorkspaces.companyId, input.companyId),
       eq(executionWorkspaces.id, root.executionWorkspaceId),
       eq(executionWorkspaces.projectId, input.projectId),
-      workspaceRequirement.activeOnly ? eq(executionWorkspaces.status, "active") : undefined,
+      workspaceRequirement.activeOnly
+        ? eq(executionWorkspaces.status, "active")
+        : notInArray(executionWorkspaces.status, CLOSED_WORKSPACE_STATUSES),
       eq(executionWorkspaces.mode, "isolated_workspace"),
       eq(executionWorkspaces.strategyType, "git_worktree"),
       eq(executionWorkspaces.providerType, "git_worktree"),

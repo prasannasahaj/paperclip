@@ -213,6 +213,19 @@ describeEmbeddedPostgres("feature-scoped task workspaces", () => {
     expect((await readIssue(child.id)).executionWorkspaceId).toBe(rootWorkspaceId);
   });
 
+  it.each(["archived", "cleanup_failed"] as const)("feature scope: a child bound to a %s root worktree is released", async (closedStatus) => {
+    const fixture = await seedFeatureRoot();
+    const rootWorkspaceId = await realizeRootWorkspace(fixture);
+    const child = await issueService(db).create(fixture.companyId, { parentId: fixture.rootIssueId, title: "Child" });
+    await db.update(executionWorkspaces).set({ status: closedStatus, closedAt: new Date() })
+      .where(eq(executionWorkspaces.id, rootWorkspaceId));
+
+    expect(await db.transaction(tx => releaseAncestorWorkspaceBinding(tx, {
+      companyId: fixture.companyId, issueId: child.id,
+    }))).toBe(true);
+    expect((await readIssue(child.id)).executionWorkspaceId).toBeNull();
+  });
+
   it("feature scope: an unbound child does not bind to an idle root worktree", async () => {
     const fixture = await seedFeatureRoot();
     const child = await issueService(db).create(fixture.companyId, { parentId: fixture.rootIssueId, title: "Early child" });
