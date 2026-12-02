@@ -15,7 +15,7 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAcces
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
-import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
+import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace, withAnonymousGitFallback } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
   mayBeIsolatedTaskDirectoryWorkspace, readTaskDirectoryRetention, restoreIsolatedTaskDirectory, supersedeTaskDirectoryRestorePoint,
   sweepIsolatedTaskDirectories, inspectIsolatedTaskDirectoryFolders, taskDirectoryFoldersForHints, taskDirectoryCandidateFilter, TASK_DIRECTORY_RESTORE_POINT_EXPIRED_WARNING, TASK_DIRECTORY_RETENTION_KEY,
@@ -26,7 +26,7 @@ import { hasPendingNestedCloneMigration, isNestedCloneMigrationCandidate, nextNe
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
 import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpirationLocks, GitCacheRestorationFailure, gitRestorePointExpired,
-  classifyWorkspaceRestorationError, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
+  classifyWorkspaceRestorationError, verifyRemoteGitCommit, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
@@ -34,7 +34,7 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "./workspace-host-provision.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { taskWorkspaceSelectableCondition } from "./task-workspace-selection.js";
-import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings, isFeatureWorkspaceBinding, resolveShareableFeatureWorkspaceId } from "./task-workspace-lineage.js";
+import { bindsRelativesExecutionWorkspace, buildIndependentTaskWorkspaceSettings, isFeatureWorkspaceBinding, loadProjectTaskWorkspaceScope, resolveShareableFeatureWorkspaceId } from "./task-workspace-lineage.js";
 import { executionWorkspaceRepositoryService, canonicalRepositoryRoot } from "./execution-workspace-repositories.js";
 import { assertSelectedWorkspaceTrust, type TaskWorkspaceCreationTrustContext } from "./task-repository-acquisition.js";
 import { forbidden } from "../errors.js";
@@ -303,6 +303,44 @@ function terminalWorkspaceTargetFilter(targets: TerminalWorkspaceTargets) {
   return or(byWorkspace, byIssue) ?? sql`false`;
 }
 
+const MERGED_DELIVERY_STATES: ReadonlySet<ExecutionWorkspaceDeliveryState> = new Set([
+  "merged_via_pr", "merged_by_ancestry", "merged_via_work_product",
+]);
+
+function mergedPullRequestWorkProductOfWorkspace(workspace: Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">) {
+  return sql<boolean>`merged_work_product.company_id = ${workspace.companyId}
+    AND merged_work_product.type = 'pull_request'
+    AND merged_work_product.status = 'merged'
+    AND (
+      merged_work_product.execution_workspace_id = ${workspace.id}
+      OR (merged_work_product.execution_workspace_id IS NULL AND merged_work_product.issue_id IN (
+        WITH RECURSIVE work_product_tree(id) AS (
+          SELECT root.id FROM ${issues} root
+          WHERE root.company_id = ${workspace.companyId} AND root.id = ${workspace.sourceIssueId}
+          UNION
+          SELECT child.id FROM ${issues} child
+          JOIN work_product_tree parent ON child.parent_id = parent.id
+          WHERE child.company_id = ${workspace.companyId}
+        )
+        SELECT id FROM work_product_tree
+      ))
+    )`;
+}
+
+function mergedFeatureWorkProductArchiveGuards(
+  workspace: Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">,
+  cooldownCutoff: Date | null,
+) {
+  const merged = mergedPullRequestWorkProductOfWorkspace(workspace);
+  return [
+    sql<boolean>`EXISTS (SELECT 1 FROM ${issueWorkProducts} merged_work_product WHERE ${merged})`,
+    cooldownCutoff
+      ? sql<boolean>`NOT EXISTS (SELECT 1 FROM ${issueWorkProducts} merged_work_product WHERE ${merged}
+          AND merged_work_product.updated_at > ${cooldownCutoff.toISOString()}::timestamptz)`
+      : undefined,
+  ];
+}
+
 const workspaceSourceKeys = ["providerType", "cwd", "providerRef", "projectId", "projectWorkspaceId", "sourceIssueId", "mode", "strategyType", "branchName", "repoUrl", "baseRef"] as const;
 
 function preserveWorkspaceMetadataForPatch(
@@ -436,8 +474,10 @@ export function deriveExecutionWorkspaceDeliveryState(input: {
   mergedPullRequest: boolean;
   pullRequestStateUnknown: boolean;
   isMergedIntoBase: boolean | null;
+  mergedWorkProductOnRemote?: boolean;
 }): ExecutionWorkspaceDeliveryState {
   if (input.sourceIssueTerminal && input.mergedPullRequest) return "merged_via_pr";
+  if (input.mergedWorkProductOnRemote) return "merged_via_work_product";
   if (input.isMergedIntoBase === true) return "merged_by_ancestry";
   if (input.isMergedIntoBase === false && !input.pullRequestStateUnknown) return "unmerged";
   return "unknown";
@@ -2266,6 +2306,25 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       projectSource: { projectId: binding.projectId, workspaceId: binding.projectWorkspaceId } };
   }
 
+  async function latestMergedFeatureWorkProductAt(workspace: ExecutionWorkspaceRow): Promise<Date | null> {
+    if (workspace.providerType !== "git_worktree" || readRemoteWorkspaceAuthority(workspace.metadata)
+      || !workspace.sourceIssueId || isClosedExecutionWorkspaceStatus(workspace.status)) return null;
+    const rows = await retryIdempotentDatabaseOperation(() => db.execute<{ merged_at: string | Date | null }>(sql`
+      SELECT max(merged_work_product.updated_at) AS merged_at
+      FROM ${issueWorkProducts} merged_work_product
+      WHERE ${mergedPullRequestWorkProductOfWorkspace(workspace)}`));
+    const mergedAt = rows[0]?.merged_at;
+    if (!mergedAt) return null;
+    const scope = await loadProjectTaskWorkspaceScope(db, { companyId: workspace.companyId, projectId: workspace.projectId });
+    return scope === "feature" ? new Date(mergedAt) : null;
+  }
+
+  async function isCommitReproducibleFromRemote(workspace: ExecutionWorkspaceRow, commit: string) {
+    if (!workspace.repoUrl || !workspace.sourceIssueId) return false;
+    const resolveGitAuth = withAnonymousGitFallback(createIssueGitRemoteAuthProvider(db, workspace.companyId, workspace.sourceIssueId));
+    return verifyRemoteGitCommit(workspace.repoUrl, commit, resolveGitAuth).then(() => true, () => false);
+  }
+
   async function assessDelivery(
     workspace: ExecutionWorkspaceRow,
     git: ExecutionWorkspaceCloseGitReadiness | null,
@@ -2289,7 +2348,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }
     let mergedPullRequest = false;
     let pullRequestStateUnknown = false;
-    const workspaceHeadSha = workspace.providerType === "plugin" ? git?.headSha ?? null : sourceIssueTerminal && git?.repoRoot && git.workspacePath
+    const mergedFeatureWorkProductAt = await latestMergedFeatureWorkProductAt(workspace);
+    const workspaceDirty = Boolean(git?.hasDirtyTrackedFiles || git?.hasUntrackedFiles);
+    const workspaceHeadSha = workspace.providerType === "plugin" ? git?.headSha ?? null
+      : (sourceIssueTerminal || mergedFeatureWorkProductAt) && git?.repoRoot && git.workspacePath
       ? await runGit(["rev-parse", "HEAD"], git.workspacePath)
         .then((result) => result.stdout.trim() || null)
         .catch(() => null)
@@ -2318,6 +2380,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
     }
 
+    const mergedWorkProductOnRemote = Boolean(mergedFeatureWorkProductAt && !mergedPullRequest && !workspaceDirty && workspaceHeadSha
+      && await isCommitReproducibleFromRemote(workspace, workspaceHeadSha));
+
     return {
       deliveryState: deriveExecutionWorkspaceDeliveryState({
         sourceIssueTerminal,
@@ -2326,11 +2391,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         isMergedIntoBase: deliveryProof
           ? deliveryProof.evidence.kind === "ancestry" && deliveryProof.headSha === workspaceHeadSha
           : git?.isMergedIntoBase ?? null,
+        mergedWorkProductOnRemote,
       }),
       sourceIssueTerminal,
       subtreeTerminal,
-      cooldownAnchor,
-      workspaceDirty: Boolean(git?.hasDirtyTrackedFiles || git?.hasUntrackedFiles),
+      cooldownAnchor: !subtreeTerminal && mergedWorkProductOnRemote ? mergedFeatureWorkProductAt : cooldownAnchor,
+      workspaceDirty,
       workspaceHeadSha,
     };
   }
@@ -3600,6 +3666,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         && git.aheadCount > 0
         && git.isMergedIntoBase === false
         && deliveryState !== "merged_via_pr"
+        && deliveryState !== "merged_via_work_product"
       ) {
         warnings.push(
           git.aheadCount === 1
@@ -4028,13 +4095,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         if (reopenPending) terminalWorkspaceDeadlines.set(workspace.id, now().getTime());
         const treeOpen = issueTree.some(issue => !TERMINAL_ISSUE_STATUSES.has(issue.status));
         const remoteWorkspace = readRemoteWorkspaceAuthority(workspace.metadata);
-        const gitExpirationCandidate = workspace.providerType !== "plugin" && !remoteWorkspace && Boolean(opts.gitCacheExpirationEnabled)
+        const mergedFeatureWorkProductAt = sourceIssue && treeOpen ? await latestMergedFeatureWorkProductAt(workspace) : null;
+        const gitExpirationCandidate = !mergedFeatureWorkProductAt && workspace.providerType !== "plugin" && !remoteWorkspace && Boolean(opts.gitCacheExpirationEnabled)
           && (hasPendingGitExpiration(workspace) || (workspace.mode === "isolated_workspace" && workspace.strategyType === "git_worktree"));
         const usingIssueIds = sourceIssue && gitExpirationCandidate && !reopenPending
           && TERMINAL_ISSUE_STATUSES.has(sourceIssue.status)
           ? await listIssuesUsingGitWorkspace(db, workspace, issueTree.map(issue => issue.id)) : null;
         const expirationTree = usingIssueIds ? issueTree.filter(issue => usingIssueIds.has(issue.id)) : issueTree;
-        if (!sourceIssue || expirationTree.some(issue => !TERMINAL_ISSUE_STATUSES.has(issue.status))) {
+        if (!mergedFeatureWorkProductAt && (!sourceIssue || expirationTree.some(issue => !TERMINAL_ISSUE_STATUSES.has(issue.status)))) {
           if (reopenPending) {
             await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true,
               expectedGeneration: readExecutionWorkspaceLifecycleGeneration(
@@ -4073,8 +4141,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedNonTerminalTree += 1;
           continue;
         }
-        const expirationTerminalAt = Math.max(...expirationTree.map(issue => issueTerminalTimestamp(issue)!.getTime()));
-        const latestTerminalAt = treeOpen ? expirationTerminalAt : Math.max(...issueTree.map(issue => issueTerminalTimestamp(issue)!.getTime()));
+        const mergedFeatureWorkProductAtMs = mergedFeatureWorkProductAt?.getTime() ?? null;
+        const expirationTerminalAt = mergedFeatureWorkProductAtMs
+          ?? Math.max(...expirationTree.map(issue => issueTerminalTimestamp(issue)!.getTime()));
+        const latestTerminalAt = mergedFeatureWorkProductAtMs
+          ?? (treeOpen ? expirationTerminalAt : Math.max(...issueTree.map(issue => issueTerminalTimestamp(issue)!.getTime())));
         if (opts.taskDirectoryRetention && !treeOpen && !reopenPending && !isClosedExecutionWorkspaceStatus(workspace.status)
           && mayBeIsolatedTaskDirectoryWorkspace(workspace) && await isIsolatedTaskDirectoryWorkspace(workspace)) {
           const dueAt = latestTerminalAt + opts.taskDirectoryRetention.terminalDelayMs;
@@ -4303,7 +4374,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           continue;
         }
         const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
-        if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
+        if (!mergedFeatureWorkProductAt && (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal)) {
           if (reopenPending) {
             // The source issue left the terminal state, so the reopen transition
             // committed. Clear the reopen-pending flag under the lifecycle lock so
@@ -4319,8 +4390,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedNonTerminalTree += 1;
           continue;
         }
-        const keepReason = assessment.workspaceDirty ? "local_data" as const
-          : assessment.deliveryState !== "merged_via_pr" && assessment.deliveryState !== "merged_by_ancestry" ? "unmerged" as const : null;
+        const deliveryAccepted = mergedFeatureWorkProductAt
+          ? assessment.deliveryState === "merged_via_work_product"
+          : MERGED_DELIVERY_STATES.has(assessment.deliveryState);
+        const keepReason = assessment.workspaceDirty ? "local_data" as const : !deliveryAccepted ? "unmerged" as const : null;
         if (keepReason && holdFingerprint) {
           const headSha = git?.headSha ?? null;
           const checks = priorHold?.reason === keepReason && priorHold.fingerprint === holdFingerprint && priorHold.headSha === headSha
@@ -4471,7 +4544,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               inArray(executionWorkspaces.status, ["active", "idle", "in_review"]),
               isNull(executionWorkspaces.closedAt),
               sql<boolean>`(${executionWorkspaces.metadata} ->> ${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY}) IS DISTINCT FROM 'true'`,
-              sql<boolean>`EXISTS (
+              mergedFeatureWorkProductAt ? undefined : sql<boolean>`EXISTS (
                 SELECT 1
                 FROM ${issues} source_issue
                 WHERE source_issue.company_id = ${workspace.companyId}
@@ -4492,7 +4565,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                   AND live_run.company_id = ${workspace.companyId}
                   AND live_run.status IN ('queued', 'running')
               )`,
-              sql<boolean>`NOT EXISTS (
+              mergedFeatureWorkProductAt ? undefined : sql<boolean>`NOT EXISTS (
                 WITH RECURSIVE issue_tree(id, status) AS (
                   SELECT root.id, root.status
                   FROM ${issues} root
@@ -4511,7 +4584,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               // the tree became terminal after the cutoff. The tree walk mirrors
               // the terminal-tree walk above. A null cutoff means the cooldown is
               // disabled, so this predicate drops out of the guard.
-              cooldownCutoff
+              cooldownCutoff && !mergedFeatureWorkProductAt
                 ? sql<boolean>`NOT EXISTS (
                 WITH RECURSIVE cooldown_tree(id, status, completed_at, cancelled_at, updated_at) AS (
                   SELECT root.id, root.status, root.completed_at, root.cancelled_at, root.updated_at
@@ -4534,6 +4607,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                 ) > ${cooldownCutoff.toISOString()}::timestamptz
               )`
                 : undefined,
+              ...(mergedFeatureWorkProductAt ? mergedFeatureWorkProductArchiveGuards(workspace, cooldownCutoff) : []),
             ))
             .returning()
             .then((rows) => rows[0] ?? null);

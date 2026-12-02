@@ -56,6 +56,20 @@ async function validateExecutionWorkspace(
   }
 }
 
+async function notifyPullRequestWorkspaceSource(
+  tx: WorkProductTransaction,
+  product: { companyId: string; issueId: string; executionWorkspaceId?: string | null },
+): Promise<void> {
+  if (!product.executionWorkspaceId) return;
+  const [workspace] = await tx
+    .select({ sourceIssueId: executionWorkspaces.sourceIssueId })
+    .from(executionWorkspaces)
+    .where(and(eq(executionWorkspaces.id, product.executionWorkspaceId), eq(executionWorkspaces.companyId, product.companyId)));
+  if (workspace?.sourceIssueId && workspace.sourceIssueId !== product.issueId) {
+    await notifyTerminalWorkspaceWork(tx, `issue:${workspace.sourceIssueId}`);
+  }
+}
+
 export interface WorkProductDiffSummary {
   additions: number | null;
   deletions: number | null;
@@ -302,6 +316,7 @@ export function workProductService(
         await notifyNativeStatusReassessment(tx, { companyId, issueId });
         if (data.type === "pull_request") {
           await notifyTerminalWorkspaceWork(tx, `issue:${issueId}`);
+          await notifyPullRequestWorkspaceSource(tx, { companyId, issueId, executionWorkspaceId: data.executionWorkspaceId });
           await notifyApprovalQueueWork(tx, companyId);
         }
         await validateExecutionWorkspace(tx, companyId, data.executionWorkspaceId);
@@ -374,6 +389,16 @@ export function workProductService(
 
         if (existing.type === "pull_request" || patch.type === "pull_request") {
           await notifyTerminalWorkspaceWork(tx, `issue:${existing.issueId}`);
+          await notifyPullRequestWorkspaceSource(tx, existing);
+          const patchedProduct = {
+            companyId: patch.companyId ?? existing.companyId,
+            issueId: patch.issueId ?? existing.issueId,
+            executionWorkspaceId: patch.executionWorkspaceId === undefined ? existing.executionWorkspaceId : patch.executionWorkspaceId,
+          };
+          if (patchedProduct.companyId !== existing.companyId || patchedProduct.issueId !== existing.issueId
+            || patchedProduct.executionWorkspaceId !== existing.executionWorkspaceId) {
+            await notifyPullRequestWorkspaceSource(tx, patchedProduct);
+          }
           await notifyApprovalQueueWork(tx, existing.companyId);
         }
 
@@ -453,7 +478,9 @@ export function workProductService(
           await notifyApprovalQueueWork(tx, companyId);
         }
         for (const value of values) {
-          if (value.type === "pull_request") await notifyTerminalWorkspaceWork(tx, `issue:${value.issueId}`);
+          if (value.type !== "pull_request") continue;
+          await notifyTerminalWorkspaceWork(tx, `issue:${value.issueId}`);
+          await notifyPullRequestWorkspaceSource(tx, value);
         }
         await insertRowsInChunks(tx, issueWorkProducts, values);
       });

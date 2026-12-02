@@ -42,6 +42,7 @@ export type ExecutionWorkspaceStatus =
 export type ExecutionWorkspaceDeliveryState =
   | "merged_via_pr"
   | "merged_by_ancestry"
+  | "merged_via_work_product"
   | "unmerged"
   | "unknown";
 

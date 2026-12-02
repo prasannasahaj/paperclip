@@ -15,6 +15,7 @@ export const executionWorkspaceStatusSchema = z.enum([
 export const executionWorkspaceDeliveryStateSchema = z.enum([
   "merged_via_pr",
   "merged_by_ancestry",
+  "merged_via_work_product",
   "unmerged",
   "unknown",
 ]);
