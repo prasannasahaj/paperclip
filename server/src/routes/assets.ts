@@ -363,11 +363,15 @@ export function assetRoutes(db: Db, storage: StorageService) {
     if (!inlineSafe) {
       res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
     }
-    const filename = asset.originalFilename ?? "asset";
     const disposition = inlineSafe
       ? "inline"
       : "attachment";
-    res.setHeader("Content-Disposition", `${disposition}; filename=\"${filename.replaceAll("\"", "")}\"`);
+    res.attachment(asset.originalFilename ?? "asset");
+    res.setHeader("Content-Type", responseContentType);
+    res.setHeader(
+      "Content-Disposition",
+      String(res.getHeader("Content-Disposition")).replace(/^attachment;/, `${disposition};`),
+    );
 
     object.stream.on("error", (err) => {
       next(err);
