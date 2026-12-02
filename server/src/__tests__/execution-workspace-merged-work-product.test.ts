@@ -190,7 +190,9 @@ describeEmbeddedPostgres("a merged work product closes a feature worktree", () =
     expect(await worktreeExists(fixture.worktreePath)).toBe(false);
     const [archivedActivity] = await db.select().from(activityLog)
       .where(eq(activityLog.action, "execution_workspace.issue_terminal_archived"));
-    expect(archivedActivity?.details).toMatchObject({ deliveryState: "merged_via_work_product" });
+    expect(archivedActivity?.details).toMatchObject({
+      deliveryState: "merged_via_work_product", cleanupReason: "issue_terminal", trigger: "merged_work_product",
+    });
   }, 30_000);
 
   it("dirty worktree is kept as local_data", async () => {

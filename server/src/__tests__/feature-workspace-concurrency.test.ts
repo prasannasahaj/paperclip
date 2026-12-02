@@ -5,8 +5,10 @@ import {
   agents,
   companies,
   createDb,
+  environments,
   executionWorkspaces,
   heartbeatRuns,
+  instanceSettings,
   issues,
   projectWorkspaces,
   projects,
@@ -20,8 +22,15 @@ import {
   WorkspaceBusyDeferral,
   type HeartbeatRetryDependencies,
 } from "../services/heartbeat/retries.ts";
-import { deferWhileFeatureWorkspaceHeld } from "../services/heartbeat/environment-selection.ts";
+import {
+  deferWhileFeatureWorkspaceHeld,
+  selectHeartbeatEnvironment,
+  type HeartbeatEnvironmentSelectionInput,
+} from "../services/heartbeat/environment-selection.ts";
 import { ConfigurationIncompleteFailure } from "../services/heartbeat/run-preparation.ts";
+import { environmentService } from "../services/environments.ts";
+import { executionWorkspaceService } from "../services/execution-workspaces.ts";
+import { instanceSettingsService } from "../services/instance-settings.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -47,7 +56,9 @@ describeEmbeddedPostgres("feature workspace concurrency", () => {
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
+    await db.delete(environments);
     await db.delete(agents);
+    await db.delete(instanceSettings);
     await db.delete(companies);
   });
 
@@ -93,7 +104,8 @@ describeEmbeddedPostgres("feature workspace concurrency", () => {
       .where(eq(issues.id, rootIssueId));
     await db.insert(issues).values({
       id: childIssueId, companyId, projectId, projectWorkspaceId, parentId: rootIssueId, title: "Feature child",
-      status: "in_progress", priority: "medium", executionWorkspaceId: workspaceId, executionWorkspacePreference: "reuse_existing",
+      status: "in_progress", priority: "medium", assigneeAgentId: agentId, executionWorkspaceSettings: isolatedWorktreeSettings,
+      executionWorkspaceId: workspaceId, executionWorkspacePreference: "reuse_existing",
     });
     return { companyId, projectId, rootIssueId, childIssueId, workspaceId, agentId };
   }
@@ -117,6 +129,79 @@ describeEmbeddedPostgres("feature workspace concurrency", () => {
     });
   }
 
+  async function selectEnvironmentForChildRun(
+    fixture: Awaited<ReturnType<typeof seedFeature>>,
+    run: typeof heartbeatRuns.$inferSelect,
+  ) {
+    const [child] = await db.select().from(issues).where(eq(issues.id, fixture.childIssueId));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, fixture.agentId));
+    const input: HeartbeatEnvironmentSelectionInput = {
+      run,
+      agent: agent!,
+      task: {
+        issueRef: child!, issueContext: child!, issueId: child!.id, context: { issueId: child!.id },
+        executionProjectId: fixture.projectId, workspaceProjectContext: { hasWorkspace: true }, boundSourceWorkspace: null,
+        hasSelectedWorkspaceSource: false, taskWorkspaceIntent: null, responsibleUserId: null, freshWorkspace: null,
+      },
+      policy: {
+        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+        requestedExecutionWorkspaceMode: "isolated_workspace", isolatedWorkspacesEnabled: true,
+        projectExecutionWorkspacePolicy: featureScopePolicy as HeartbeatEnvironmentSelectionInput["policy"]["projectExecutionWorkspacePolicy"],
+        issueExecutionWorkspaceSettings: isolatedWorktreeSettings as HeartbeatEnvironmentSelectionInput["policy"]["issueExecutionWorkspaceSettings"],
+      },
+      config: { config: {}, sourceWorkspaceConfig: {}, issueAssigneeOverrides: null },
+      services: {
+        environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db),
+        instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: async () => null,
+        findExecutionWorkspaceHolder: findExecutionWorkspaceHolder(),
+      },
+    };
+    return selectHeartbeatEnvironment(db, input);
+  }
+
+  it("environment selection defers a child run while a live run holds the feature worktree", async () => {
+    const fixture = await seedFeature(featureScopePolicy);
+    const holderRun = await startRun(fixture, fixture.rootIssueId);
+    const childRun = await startRun(fixture, fixture.childIssueId);
+
+    const selection = selectEnvironmentForChildRun(fixture, childRun);
+
+    await expect(selection).rejects.toBeInstanceOf(WorkspaceBusyDeferral);
+    await expect(selection).rejects.toMatchObject({
+      executionWorkspaceId: fixture.workspaceId,
+      holder: { runId: holderRun.id, issueId: fixture.rootIssueId },
+    });
+  });
+
+  it("environment selection fails a child run closed while a stale run holds the feature worktree", async () => {
+    const fixture = await seedFeature(featureScopePolicy);
+    const holderRun = await startRun(fixture, fixture.rootIssueId);
+    const longAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    await db.update(heartbeatRuns).set({ createdAt: longAgo, startedAt: longAgo, lastOutputAt: longAgo })
+      .where(eq(heartbeatRuns.id, holderRun.id));
+    const childRun = await startRun(fixture, fixture.childIssueId);
+
+    const selection = selectEnvironmentForChildRun(fixture, childRun);
+
+    await expect(selection).rejects.toBeInstanceOf(ConfigurationIncompleteFailure);
+    await expect(selection).rejects.toMatchObject({
+      resultJson: {
+        configurationIncomplete: {
+          reason: "shared_realization_unsupported", issueId: fixture.childIssueId, holderRunId: holderRun.id, holderStale: true,
+        },
+      },
+    });
+  });
+
+  it("environment selection proceeds for a child run when no other run holds the feature worktree", async () => {
+    const fixture = await seedFeature(featureScopePolicy);
+    const childRun = await startRun(fixture, fixture.childIssueId);
+
+    const selection = await selectEnvironmentForChildRun(fixture, childRun);
+
+    expect(selection.reusableExistingExecutionWorkspace?.id).toBe(fixture.workspaceId);
+  });
+
   it("second run on a feature workspace is deferred with WorkspaceBusyDeferral", async () => {
     const fixture = await seedFeature(featureScopePolicy);
     const holderRun = await startRun(fixture, fixture.rootIssueId);
@@ -130,6 +215,16 @@ describeEmbeddedPostgres("feature workspace concurrency", () => {
       holder: { runId: holderRun.id, issueId: fixture.rootIssueId },
       deferralAttempt: 0,
     });
+  });
+
+  it("a bound child is still deferred while a holder runs after the feature worktree goes idle", async () => {
+    const fixture = await seedFeature(featureScopePolicy);
+    await db.update(executionWorkspaces).set({ status: "idle" }).where(eq(executionWorkspaces.id, fixture.workspaceId));
+    const holderRun = await startRun(fixture, fixture.rootIssueId);
+    const childRun = await startRun(fixture, fixture.childIssueId);
+
+    await expect(deferral(fixture, { issueId: fixture.childIssueId, executionWorkspaceId: fixture.workspaceId, run: childRun }))
+      .rejects.toMatchObject({ holder: { runId: holderRun.id, issueId: fixture.rootIssueId } });
   });
 
   it("the feature root waits while a child runs in its worktree", async () => {

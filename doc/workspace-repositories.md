@@ -262,10 +262,16 @@ worktree from the project base. A project can opt into sharing with
 
 Under `feature`, the descendants of a root task bind to the root task's workspace
 instead of creating their own, so one feature's tasks work on one branch and one
-checkout. Only that workspace is shared, and only when it is an active, local
+checkout. Only that workspace is shared, and only when it is a local
 `isolated_workspace` `git_worktree` of the same project; a child in another project, or
-a root whose workspace is remote or not yet realized, keeps its own workspace. A child
-created before the root realizes its workspace binds once the root does.
+a root whose workspace is remote or not yet realized, keeps its own workspace. A new
+binding needs the root's worktree to be `active`; a task already bound keeps the
+binding when that worktree goes `idle`. A child created before the root realizes its
+workspace is not bound at that moment: it binds at the admission of its next run that
+applies workspace selection, provided the root's worktree is active then. A run that
+resumes an admitted native execution input, a native restart, a process-loss retry, or
+a continuation that keeps its current workspace skips that step, so such a child may
+realize and keep its own workspace instead.
 
 Runs on a shared worktree never overlap. A run that finds another run holding the
 worktree is deferred and retried (the workspace-busy deferral), and the task's own

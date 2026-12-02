@@ -201,6 +201,27 @@ describeEmbeddedPostgres("feature-scoped task workspaces", () => {
     expect((await readIssue(child.id)).executionWorkspaceId).toBe(rootWorkspaceId);
   });
 
+  it("feature scope: a bound child keeps the root's worktree after that worktree goes idle", async () => {
+    const fixture = await seedFeatureRoot();
+    const rootWorkspaceId = await realizeRootWorkspace(fixture);
+    const child = await issueService(db).create(fixture.companyId, { parentId: fixture.rootIssueId, title: "Child" });
+    await db.update(executionWorkspaces).set({ status: "idle" }).where(eq(executionWorkspaces.id, rootWorkspaceId));
+
+    expect(await db.transaction(tx => releaseAncestorWorkspaceBinding(tx, {
+      companyId: fixture.companyId, issueId: child.id,
+    }))).toBe(false);
+    expect((await readIssue(child.id)).executionWorkspaceId).toBe(rootWorkspaceId);
+  });
+
+  it("feature scope: an unbound child does not bind to an idle root worktree", async () => {
+    const fixture = await seedFeatureRoot();
+    const child = await issueService(db).create(fixture.companyId, { parentId: fixture.rootIssueId, title: "Early child" });
+    await realizeRootWorkspace(fixture, { status: "idle" });
+
+    expect(await db.transaction(tx => bindFeatureWorkspace(tx, { companyId: fixture.companyId, issueId: child.id }))).toBe(false);
+    expect((await readIssue(child.id)).executionWorkspaceId).toBeNull();
+  });
+
   it("feature scope: an explicit root workspace id on a new child is kept", async () => {
     const fixture = await seedFeatureRoot();
     const rootWorkspaceId = await realizeRootWorkspace(fixture);

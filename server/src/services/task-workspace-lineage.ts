@@ -219,9 +219,10 @@ export async function resolveFeatureWorkspaceRoot(
   return { rootIssueId, executionWorkspaceId: root?.executionWorkspaceId ?? null };
 }
 
-export async function resolveShareableFeatureWorkspaceId(
+async function resolveFeatureRootWorktreeId(
   db: LineageReader,
   input: { companyId: string; projectId: string | null; parentId: string | null | undefined },
+  workspaceRequirement: { activeOnly: boolean },
 ): Promise<string | null> {
   if (!input.parentId || !input.projectId) return null;
   if (await loadProjectTaskWorkspaceScope(db, input) !== "feature") return null;
@@ -240,7 +241,7 @@ export async function resolveShareableFeatureWorkspaceId(
       eq(executionWorkspaces.companyId, input.companyId),
       eq(executionWorkspaces.id, root.executionWorkspaceId),
       eq(executionWorkspaces.projectId, input.projectId),
-      eq(executionWorkspaces.status, "active"),
+      workspaceRequirement.activeOnly ? eq(executionWorkspaces.status, "active") : undefined,
       eq(executionWorkspaces.mode, "isolated_workspace"),
       eq(executionWorkspaces.strategyType, "git_worktree"),
       eq(executionWorkspaces.providerType, "git_worktree"),
@@ -250,12 +251,26 @@ export async function resolveShareableFeatureWorkspaceId(
   return workspace.id;
 }
 
+export function resolveShareableFeatureWorkspaceId(
+  db: LineageReader,
+  input: { companyId: string; projectId: string | null; parentId: string | null | undefined },
+): Promise<string | null> {
+  return resolveFeatureRootWorktreeId(db, input, { activeOnly: true });
+}
+
+function resolveBoundFeatureWorkspaceId(
+  db: LineageReader,
+  input: { companyId: string; projectId: string | null; parentId: string | null | undefined },
+): Promise<string | null> {
+  return resolveFeatureRootWorktreeId(db, input, { activeOnly: false });
+}
+
 export async function sharesFeatureWorkspace(
   db: LineageReader,
   task: { companyId: string; id: string; projectId: string | null; executionWorkspaceId: string | null },
 ): Promise<boolean> {
   if (!task.executionWorkspaceId) return false;
-  const featureWorkspaceId = await resolveShareableFeatureWorkspaceId(db, {
+  const featureWorkspaceId = await resolveBoundFeatureWorkspaceId(db, {
     companyId: task.companyId, projectId: task.projectId, parentId: task.id,
   });
   return featureWorkspaceId === task.executionWorkspaceId;
@@ -266,6 +281,6 @@ export async function isFeatureWorkspaceBinding(
   task: { companyId: string; projectId: string | null; parentId: string | null; executionWorkspaceId: string | null },
 ): Promise<boolean> {
   if (!task.executionWorkspaceId) return false;
-  const sharedWorkspaceId = await resolveShareableFeatureWorkspaceId(db, task);
-  return sharedWorkspaceId === task.executionWorkspaceId;
+  const boundWorkspaceId = await resolveBoundFeatureWorkspaceId(db, task);
+  return boundWorkspaceId === task.executionWorkspaceId;
 }

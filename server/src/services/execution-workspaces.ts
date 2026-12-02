@@ -2320,14 +2320,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   async function latestMergedFeatureWorkProductAt(workspace: ExecutionWorkspaceRow): Promise<Date | null> {
     if (workspace.providerType !== "git_worktree" || readRemoteWorkspaceAuthority(workspace.metadata)
       || !workspace.sourceIssueId || isClosedExecutionWorkspaceStatus(workspace.status)) return null;
+    const scope = await loadProjectTaskWorkspaceScope(db, { companyId: workspace.companyId, projectId: workspace.projectId });
+    if (scope !== "feature") return null;
     const rows = await retryIdempotentDatabaseOperation(() => db.execute<{ merged_at: string | Date | null }>(sql`
       SELECT max(merged_work_product.updated_at) AS merged_at
       FROM ${issueWorkProducts} merged_work_product
       WHERE ${mergedPullRequestWorkProductOfWorkspace(workspace)}`));
     const mergedAt = rows[0]?.merged_at;
-    if (!mergedAt) return null;
-    const scope = await loadProjectTaskWorkspaceScope(db, { companyId: workspace.companyId, projectId: workspace.projectId });
-    return scope === "feature" ? new Date(mergedAt) : null;
+    return mergedAt ? new Date(mergedAt) : null;
   }
 
   async function mergedFeatureWorkspaceIdleSince(workspace: ExecutionWorkspaceRow): Promise<Date | null> {
@@ -4655,6 +4655,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             deliveryState: assessment.deliveryState,
             cleanupEligibleAt: archived.cleanupEligibleAt?.toISOString() ?? null,
             cleanupReason: ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON,
+            ...(mergedFeatureIdleSince ? { trigger: "merged_work_product" } : {}),
           },
         });
 

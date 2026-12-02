@@ -95,7 +95,7 @@ const TASK_WORKSPACE_SCOPE_OPTIONS: {
   {
     value: "feature",
     label: "Feature",
-    help: "Tasks under the same parent feature share one isolated workspace.",
+    help: "Every task under a root task shares that root task's isolated workspace.",
   },
 ];
 
