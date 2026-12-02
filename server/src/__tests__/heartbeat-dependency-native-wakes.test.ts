@@ -782,4 +782,84 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
       expect(await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${blockerId}`)).toHaveLength(0);
     },
   );
+
+  describe("settle window", () => {
+    const settleWindowMs = 120_000;
+    const previousSettleWindow = process.env.PAPERCLIP_DEPENDENCY_WAKE_SETTLE_MS;
+
+    afterEach(() => {
+      if (previousSettleWindow === undefined) delete process.env.PAPERCLIP_DEPENDENCY_WAKE_SETTLE_MS;
+      else process.env.PAPERCLIP_DEPENDENCY_WAKE_SETTLE_MS = previousSettleWindow;
+    });
+
+    async function seedParentWithTwoChildCompletions() {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Settle window",
+        issuePrefix: `S${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "responsible-user" });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Parent", role: "engineer",
+        status: "active", adapterType: "codex_local", adapterConfig: {}, permissions: {},
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Parent waiting on two children", status: "in_progress",
+        assigneeAgentId: agentId, responsibleUserId: "responsible-user" });
+      const intents = [];
+      for (const requestedAgoMs of [90_000, 30_000]) {
+        const childId = randomUUID();
+        const [intent] = await db.insert(agentWakeupRequests).values({ companyId, agentId,
+          source: "automation", triggerDetail: "system", reason: "issue_children_completed",
+          requestedByActorType: "system", requestedByActorId: "native-status-committer",
+          requestedAt: new Date(Date.now() - requestedAgoMs),
+          idempotencyKey: `issue_children_completed:${issueId}:${childId}`,
+          payload: { issueId, taskId: issueId, _paperclipWakeContext: {
+            issueId, taskId: issueId, source: "native_status_decision", completedChildIssueId: childId, childIssueIds: [childId],
+          } },
+        }).returning();
+        intents.push(intent!);
+      }
+      return { companyId, agentId, issueId, intents };
+    }
+
+    it("holds a dependency wake until its settle window ends and reports the deadline", async () => {
+      process.env.PAPERCLIP_DEPENDENCY_WAKE_SETTLE_MS = String(settleWindowMs);
+      const { companyId, intents } = await seedParentWithTwoChildCompletions();
+      const deadlines: number[] = [];
+
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId, onDeferredDeadline: (at) => deadlines.push(at) });
+
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+      expect(Math.min(...deadlines)).toBe(intents[0]!.requestedAt.getTime() + settleWindowMs);
+      const stored = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+      expect(stored.map((row) => row.status)).toEqual(["queued", "queued"]);
+    });
+
+    it("runs one wake for every completion that arrived during the window", async () => {
+      process.env.PAPERCLIP_DEPENDENCY_WAKE_SETTLE_MS = String(settleWindowMs);
+      const { companyId, intents } = await seedParentWithTwoChildCompletions();
+      await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - settleWindowMs - 1_000) })
+        .where(eq(agentWakeupRequests.id, intents[0]!.id));
+
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId, requestId: intents[0]!.id });
+      await heartbeat.drainActiveRunExecutions();
+
+      const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+        .filter((run) => (run.contextSnapshot as Record<string, unknown> | null)?.wakeReason === "issue_children_completed");
+      expect(runs).toHaveLength(1);
+      const stored = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, intents[1]!.id));
+      expect(stored[0]).toMatchObject({ status: "coalesced", runId: runs[0]!.id });
+    });
+
+    it("dispatches immediately when no settle window is configured", async () => {
+      delete process.env.PAPERCLIP_DEPENDENCY_WAKE_SETTLE_MS;
+      const { companyId } = await seedParentWithTwoChildCompletions();
+
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+      await heartbeat.drainActiveRunExecutions();
+
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).length).toBeGreaterThan(0);
+    });
+  });
 });
