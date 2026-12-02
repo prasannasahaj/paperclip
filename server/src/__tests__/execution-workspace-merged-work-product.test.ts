@@ -22,7 +22,11 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { executionWorkspaceService } from "../services/execution-workspaces.ts";
+import {
+  EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY,
+  EXECUTION_WORKSPACE_REOPEN_PENDING_SINCE_METADATA_KEY,
+  executionWorkspaceService,
+} from "../services/execution-workspaces.ts";
 import { workProductService } from "../services/work-products.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 
@@ -34,6 +38,7 @@ const featureScopePolicy = { enabled: true, taskWorkspaceScope: "feature" };
 const taskScopePolicy = { enabled: true, taskWorkspaceScope: "task" };
 const FEATURE_BRANCH = "feature-merge-request";
 const DAY_MS = 24 * 60 * 60 * 1000;
+const SEEDED_AT = new Date("2020-01-01T00:00:00Z");
 
 async function git(cwd: string, args: string[]) {
   const output = await execFileAsync("git", ["-C", cwd, ...args], { cwd });
@@ -127,12 +132,12 @@ describeEmbeddedPostgres("a merged work product closes a feature worktree", () =
     });
     await db.insert(issues).values({
       id: rootIssueId, companyId, projectId, title: "Feature root", status: "in_review", priority: "medium",
-      executionWorkspaceId: workspaceId,
+      executionWorkspaceId: workspaceId, updatedAt: SEEDED_AT,
     });
     await db.insert(issues).values({
       id: childIssueId, companyId, projectId, parentId: rootIssueId, title: "Feature child",
       status: options.childStatus ?? "done", priority: "medium", executionWorkspaceId: workspaceId,
-      completedAt: options.childStatus === "in_progress" ? null : new Date("2020-01-01T00:00:00Z"),
+      completedAt: options.childStatus === "in_progress" ? null : SEEDED_AT, updatedAt: SEEDED_AT,
     });
     await db.update(executionWorkspaces)
       .set({ sourceIssueId: rootIssueId, updatedAt: new Date("2020-01-01T00:00:00Z") })
@@ -253,6 +258,77 @@ describeEmbeddedPostgres("a merged work product closes a feature worktree", () =
     expect(await reaper({ cooldownDays: 1, now: () => new Date(nowMs + DAY_MS) }).sweepTerminalWorkspaces())
       .toMatchObject({ archived: 1 });
     expect(await workspaceStatus(fixture.workspaceId)).toBe("archived");
+  }, 30_000);
+
+  it("a bound non-source child in_progress keeps the worktree", async () => {
+    const fixture = await seedFeatureWorkspace({ childStatus: "in_progress" });
+    await recordMergedMergeRequest(fixture);
+
+    expect(await reaper().sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedNonTerminalTree: 1 });
+
+    expect(await workspaceStatus(fixture.workspaceId)).toBe("active");
+    expect(await worktreeExists(fixture.worktreePath)).toBe(true);
+  }, 30_000);
+
+  it("the worktree is removed once the bound child is done while the root stays in_review", async () => {
+    const fixture = await seedFeatureWorkspace({ childStatus: "in_progress" });
+    await recordMergedMergeRequest(fixture);
+    expect(await reaper().sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+
+    await db.update(issues).set({ status: "done", completedAt: SEEDED_AT }).where(eq(issues.id, fixture.childIssueId));
+
+    expect(await reaper().sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+    expect(await workspaceStatus(fixture.workspaceId)).toBe("archived");
+    expect(await worktreeExists(fixture.worktreePath)).toBe(false);
+  }, 30_000);
+
+  it("a bound child that is done does not block removal", async () => {
+    const fixture = await seedFeatureWorkspace({ childStatus: "done" });
+    await recordMergedMergeRequest(fixture);
+
+    expect(await reaper().sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+
+    expect(await workspaceStatus(fixture.workspaceId)).toBe("archived");
+  }, 30_000);
+
+  it("activity after the merge restarts the cooldown", async () => {
+    const nowMs = Date.UTC(2026, 5, 1);
+    const fixture = await seedFeatureWorkspace();
+    await recordMergedMergeRequest(fixture, { updatedAt: new Date(nowMs - 10 * DAY_MS) });
+    const agentId = randomUUID();
+    await db.insert(agents).values({
+      id: agentId, companyId: fixture.companyId, name: "Coder", role: "engineer", status: "active",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    const runFinishedAt = new Date(nowMs - DAY_MS / 2);
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(), companyId: fixture.companyId, agentId, issueId: fixture.childIssueId, status: "succeeded",
+      createdAt: runFinishedAt, startedAt: runFinishedAt, finishedAt: runFinishedAt,
+    });
+
+    expect(await reaper({ cooldownDays: 1, now: () => new Date(nowMs) }).sweepTerminalWorkspaces())
+      .toMatchObject({ archived: 0, skippedCooldown: 1 });
+    expect(await workspaceStatus(fixture.workspaceId)).toBe("active");
+
+    expect(await reaper({ cooldownDays: 1, now: () => new Date(nowMs + DAY_MS) }).sweepTerminalWorkspaces())
+      .toMatchObject({ archived: 1 });
+  }, 30_000);
+
+  it("a reopen-pending worktree is not removed because a merged work product exists", async () => {
+    const fixture = await seedFeatureWorkspace();
+    await recordMergedMergeRequest(fixture);
+    await db.update(executionWorkspaces).set({
+      metadata: {
+        [EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY]: true,
+        [EXECUTION_WORKSPACE_REOPEN_PENDING_SINCE_METADATA_KEY]: new Date().toISOString(),
+      },
+      updatedAt: SEEDED_AT,
+    }).where(eq(executionWorkspaces.id, fixture.workspaceId));
+
+    expect(await reaper().sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
+
+    expect(await workspaceStatus(fixture.workspaceId)).toBe("active");
+    expect(await worktreeExists(fixture.worktreePath)).toBe(true);
   }, 30_000);
 
   it("task scope still requires a terminal tree", async () => {

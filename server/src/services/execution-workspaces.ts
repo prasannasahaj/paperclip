@@ -327,6 +327,16 @@ function mergedPullRequestWorkProductOfWorkspace(workspace: Pick<ExecutionWorksp
     )`;
 }
 
+function openBoundNonSourceIssueOfWorkspace(workspace: Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">) {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM ${issues} bound_issue
+    WHERE bound_issue.company_id = ${workspace.companyId}
+      AND bound_issue.execution_workspace_id = ${workspace.id}
+      AND bound_issue.id IS DISTINCT FROM ${workspace.sourceIssueId}
+      AND bound_issue.status NOT IN ('done', 'cancelled')
+  )`;
+}
+
 function mergedFeatureWorkProductArchiveGuards(
   workspace: Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">,
   cooldownCutoff: Date | null,
@@ -334,6 +344,7 @@ function mergedFeatureWorkProductArchiveGuards(
   const merged = mergedPullRequestWorkProductOfWorkspace(workspace);
   return [
     sql<boolean>`EXISTS (SELECT 1 FROM ${issueWorkProducts} merged_work_product WHERE ${merged})`,
+    sql<boolean>`NOT ${openBoundNonSourceIssueOfWorkspace(workspace)}`,
     cooldownCutoff
       ? sql<boolean>`NOT EXISTS (SELECT 1 FROM ${issueWorkProducts} merged_work_product WHERE ${merged}
           AND merged_work_product.updated_at > ${cooldownCutoff.toISOString()}::timestamptz)`
@@ -2319,6 +2330,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return scope === "feature" ? new Date(mergedAt) : null;
   }
 
+  async function mergedFeatureWorkspaceIdleSince(workspace: ExecutionWorkspaceRow): Promise<Date | null> {
+    const mergedAt = await latestMergedFeatureWorkProductAt(workspace);
+    if (!mergedAt) return null;
+    const [openBound] = await db.execute<{ open: boolean }>(sql`SELECT ${openBoundNonSourceIssueOfWorkspace(workspace)} AS open`);
+    if (openBound?.open) return null;
+    const lastActivityAt = await gitWorkspaceLastActivityAt(db, workspace);
+    return lastActivityAt && lastActivityAt.getTime() > mergedAt.getTime() ? lastActivityAt : mergedAt;
+  }
+
   async function isCommitReproducibleFromRemote(workspace: ExecutionWorkspaceRow, commit: string) {
     if (!workspace.repoUrl || !workspace.sourceIssueId) return false;
     const resolveGitAuth = withAnonymousGitFallback(createIssueGitRemoteAuthProvider(db, workspace.companyId, workspace.sourceIssueId));
@@ -2395,7 +2415,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }),
       sourceIssueTerminal,
       subtreeTerminal,
-      cooldownAnchor: !subtreeTerminal && mergedWorkProductOnRemote ? mergedFeatureWorkProductAt : cooldownAnchor,
+      cooldownAnchor,
       workspaceDirty,
       workspaceHeadSha,
     };
@@ -4095,14 +4115,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         if (reopenPending) terminalWorkspaceDeadlines.set(workspace.id, now().getTime());
         const treeOpen = issueTree.some(issue => !TERMINAL_ISSUE_STATUSES.has(issue.status));
         const remoteWorkspace = readRemoteWorkspaceAuthority(workspace.metadata);
-        const mergedFeatureWorkProductAt = sourceIssue && treeOpen ? await latestMergedFeatureWorkProductAt(workspace) : null;
-        const gitExpirationCandidate = !mergedFeatureWorkProductAt && workspace.providerType !== "plugin" && !remoteWorkspace && Boolean(opts.gitCacheExpirationEnabled)
+        const mergedFeatureIdleSince = sourceIssue && treeOpen && !reopenPending ? await mergedFeatureWorkspaceIdleSince(workspace) : null;
+        const gitExpirationCandidate = !mergedFeatureIdleSince && workspace.providerType !== "plugin" && !remoteWorkspace && Boolean(opts.gitCacheExpirationEnabled)
           && (hasPendingGitExpiration(workspace) || (workspace.mode === "isolated_workspace" && workspace.strategyType === "git_worktree"));
         const usingIssueIds = sourceIssue && gitExpirationCandidate && !reopenPending
           && TERMINAL_ISSUE_STATUSES.has(sourceIssue.status)
           ? await listIssuesUsingGitWorkspace(db, workspace, issueTree.map(issue => issue.id)) : null;
         const expirationTree = usingIssueIds ? issueTree.filter(issue => usingIssueIds.has(issue.id)) : issueTree;
-        if (!mergedFeatureWorkProductAt && (!sourceIssue || expirationTree.some(issue => !TERMINAL_ISSUE_STATUSES.has(issue.status)))) {
+        if (!mergedFeatureIdleSince && (!sourceIssue || expirationTree.some(issue => !TERMINAL_ISSUE_STATUSES.has(issue.status)))) {
           if (reopenPending) {
             await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true,
               expectedGeneration: readExecutionWorkspaceLifecycleGeneration(
@@ -4141,10 +4161,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedNonTerminalTree += 1;
           continue;
         }
-        const mergedFeatureWorkProductAtMs = mergedFeatureWorkProductAt?.getTime() ?? null;
-        const expirationTerminalAt = mergedFeatureWorkProductAtMs
+        const mergedFeatureIdleSinceMs = mergedFeatureIdleSince?.getTime() ?? null;
+        const expirationTerminalAt = mergedFeatureIdleSinceMs
           ?? Math.max(...expirationTree.map(issue => issueTerminalTimestamp(issue)!.getTime()));
-        const latestTerminalAt = mergedFeatureWorkProductAtMs
+        const latestTerminalAt = mergedFeatureIdleSinceMs
           ?? (treeOpen ? expirationTerminalAt : Math.max(...issueTree.map(issue => issueTerminalTimestamp(issue)!.getTime())));
         if (opts.taskDirectoryRetention && !treeOpen && !reopenPending && !isClosedExecutionWorkspaceStatus(workspace.status)
           && mayBeIsolatedTaskDirectoryWorkspace(workspace) && await isIsolatedTaskDirectoryWorkspace(workspace)) {
@@ -4374,7 +4394,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           continue;
         }
         const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
-        if (!mergedFeatureWorkProductAt && (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal)) {
+        if (!mergedFeatureIdleSince && (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal)) {
           if (reopenPending) {
             // The source issue left the terminal state, so the reopen transition
             // committed. Clear the reopen-pending flag under the lifecycle lock so
@@ -4390,7 +4410,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedNonTerminalTree += 1;
           continue;
         }
-        const deliveryAccepted = mergedFeatureWorkProductAt
+        const deliveryAccepted = mergedFeatureIdleSince
           ? assessment.deliveryState === "merged_via_work_product"
           : MERGED_DELIVERY_STATES.has(assessment.deliveryState);
         const keepReason = assessment.workspaceDirty ? "local_data" as const : !deliveryAccepted ? "unmerged" as const : null;
@@ -4428,10 +4448,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         const cooldownCutoff = workspaceReaperCooldownMs > 0
           ? new Date(now().getTime() - workspaceReaperCooldownMs)
           : null;
+        const cooldownAnchor = mergedFeatureIdleSince ?? assessment.cooldownAnchor;
         if (
           cooldownCutoff
-          && assessment.cooldownAnchor
-          && assessment.cooldownAnchor.getTime() > cooldownCutoff.getTime()
+          && cooldownAnchor
+          && cooldownAnchor.getTime() > cooldownCutoff.getTime()
         ) {
           result.skippedCooldown += 1;
           continue;
@@ -4526,6 +4547,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // status, the terminal predicates, and the reopen-pending flag under the
         // lock, so it never archives a workspace that a reopen just restored.
         const archived = await withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
+          if (mergedFeatureIdleSince && cooldownCutoff) {
+            const lastActivityAt = await gitWorkspaceLastActivityAt(tx, workspace);
+            if (lastActivityAt && lastActivityAt.getTime() > cooldownCutoff.getTime()) return null;
+          }
           return tx
             .update(executionWorkspaces)
             .set({
@@ -4544,7 +4569,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               inArray(executionWorkspaces.status, ["active", "idle", "in_review"]),
               isNull(executionWorkspaces.closedAt),
               sql<boolean>`(${executionWorkspaces.metadata} ->> ${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY}) IS DISTINCT FROM 'true'`,
-              mergedFeatureWorkProductAt ? undefined : sql<boolean>`EXISTS (
+              mergedFeatureIdleSince ? undefined : sql<boolean>`EXISTS (
                 SELECT 1
                 FROM ${issues} source_issue
                 WHERE source_issue.company_id = ${workspace.companyId}
@@ -4565,7 +4590,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                   AND live_run.company_id = ${workspace.companyId}
                   AND live_run.status IN ('queued', 'running')
               )`,
-              mergedFeatureWorkProductAt ? undefined : sql<boolean>`NOT EXISTS (
+              mergedFeatureIdleSince ? undefined : sql<boolean>`NOT EXISTS (
                 WITH RECURSIVE issue_tree(id, status) AS (
                   SELECT root.id, root.status
                   FROM ${issues} root
@@ -4584,7 +4609,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               // the tree became terminal after the cutoff. The tree walk mirrors
               // the terminal-tree walk above. A null cutoff means the cooldown is
               // disabled, so this predicate drops out of the guard.
-              cooldownCutoff && !mergedFeatureWorkProductAt
+              cooldownCutoff && !mergedFeatureIdleSince
                 ? sql<boolean>`NOT EXISTS (
                 WITH RECURSIVE cooldown_tree(id, status, completed_at, cancelled_at, updated_at) AS (
                   SELECT root.id, root.status, root.completed_at, root.cancelled_at, root.updated_at
@@ -4607,7 +4632,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                 ) > ${cooldownCutoff.toISOString()}::timestamptz
               )`
                 : undefined,
-              ...(mergedFeatureWorkProductAt ? mergedFeatureWorkProductArchiveGuards(workspace, cooldownCutoff) : []),
+              ...(mergedFeatureIdleSince ? mergedFeatureWorkProductArchiveGuards(workspace, cooldownCutoff) : []),
             ))
             .returning()
             .then((rows) => rows[0] ?? null);
