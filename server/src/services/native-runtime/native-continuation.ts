@@ -2,6 +2,14 @@ import { isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAP
 import type { CaseExecutionContext, projectCaseContinuation } from "../case-context.js";
 import { caseInstructionAlreadyRepresented } from "../case-context.js";
 
+const COMPACT_WAKE_EVENT_REASONS: readonly string[] = [
+  "issue_blockers_resolved",
+  "issue_blocker_stalled",
+  "issue_monitor_due",
+  "issue_execution_promoted",
+  "issue_reopened_via_comment",
+];
+
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
  */
@@ -48,11 +56,12 @@ export function buildNativeContinuationPrompt(input: {
         messages[0]!.authorType === comments[0]!.authorType &&
         messages[0]!.authorId === comments[0]!.authorId;
     });
+  const wakeEvent = COMPACT_WAKE_EVENT_REASONS.includes(wake.reason ?? "");
   const caseHandoff = wake.reason === "case_handoff" && !!input.workflowCase && !!input.caseContext?.incomingHandoff;
   // Other provider, attachment, question, approval, and recovery paths keep
   // their specialized framing. A matching prior run still gates every delta.
   if (rawWake.chatCompletionUpdates || (wake.externalChatProvider && !externalChat) ||
-    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !caseHandoff &&
+    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !wakeEvent && !caseHandoff &&
       !(externalChat && wake.reason === "External chat message received")) ||
     wake.fallbackFetchNeeded || wake.truncated || wake.recovery || continuation?.interruptedRunId ||
     (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
@@ -79,6 +88,8 @@ export function buildNativeContinuationPrompt(input: {
       ? wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!)
       : delta.messages.filter(message => !input.workflowCase || !caseInstructionAlreadyRepresented(input.caseContext, message)),
     ...(input.workflowCase ? { workflowCase: input.workflowCase } : {}),
+    ...(wakeEvent ? { wakeReason: wake.reason } : {}),
+    ...(wakeEvent && wake.blockerStall ? { blockerStall: wake.blockerStall } : {}),
     ...(humanResponses.length ? { humanResponses } : {}),
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
@@ -91,6 +102,6 @@ export function buildNativeContinuationPrompt(input: {
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
   if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
-  if (!events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase) return null;
+  if (!wakeEvent && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase) return null;
   return JSON.stringify(events);
 }
