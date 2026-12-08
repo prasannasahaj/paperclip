@@ -110,7 +110,7 @@ suite("auto context compaction after a run", () => {
   }
 
   function service() {
-    const wakeup = vi.fn(async () => ({ id: randomUUID() }));
+    const wakeup = vi.fn(async (..._args: unknown[]) => ({ id: randomUUID() }));
     return { wakeup, service: autoContextCompactionService(db, { wakeup }) };
   }
 
